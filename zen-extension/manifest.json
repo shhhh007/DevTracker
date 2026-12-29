@@ -1,0 +1,32 @@
+﻿{
+  "manifest_version": 2,
+  "name": "DevTracker Zen",
+  "version": "0.2.0",
+  "description": "Tracks active-tab domain of the active Zen Browser window for DevTracker (local, privacy-first).",
+  "permissions": [
+    "storage",
+    "tabs",
+    "idle",
+    "alarms",
+    "http://127.0.0.1:8765/*",
+    "http://localhost:8765/*"
+  ],
+  "background": {
+    "scripts": ["src/background.js"],
+    "persistent": false
+  },
+  "browser_action": {
+    "default_title": "DevTracker",
+    "default_popup": "src/popup.html"
+  },
+  "options_ui": {
+    "page": "src/options.html",
+    "open_in_tab": true
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "devtracker@local",
+      "strict_min_version": "109.0"
+    }
+  }
+}

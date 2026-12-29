@@ -1,0 +1,69 @@
+{
+  "name": "devtracker-vscode",
+  "displayName": "DevTracker",
+  "description": "Tracks VS Code activity for DevTracker (local, privacy-first).",
+  "version": "0.1.0",
+  "publisher": "devtracker",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "devtracker.toggleTracking",
+        "title": "DevTracker: Toggle Tracking"
+      },
+      {
+        "command": "devtracker.showStatus",
+        "title": "DevTracker: Show Status"
+      }
+    ],
+    "configuration": {
+      "title": "DevTracker",
+      "properties": {
+        "devtracker.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable DevTracker activity reporting."
+        },
+        "devtracker.backendUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8765",
+          "description": "DevTracker backend URL (localhost only)."
+        },
+        "devtracker.apiToken": {
+          "type": "string",
+          "default": "devtracker-local-token",
+          "description": "Local API token (X-API-Key)."
+        },
+        "devtracker.heartbeatSeconds": {
+          "type": "number",
+          "default": 30,
+          "minimum": 10,
+          "description": "Heartbeat interval in seconds."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "vscode:prepublish": "npm run compile",
+    "watch": "tsc -watch -p ./",
+    "lint": "tsc --noEmit -p ./",
+    "test": "npm run compile && node --test tests/*.test.js",
+    "package": "vsce package --out devtracker-vscode.vsix"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.30",
+    "@types/vscode": "^1.80.0",
+    "@vscode/vsce": "^4.1.1",
+    "typescript": "^5.4.5"
+  }
+}

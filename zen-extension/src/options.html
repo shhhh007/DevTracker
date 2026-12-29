@@ -1,0 +1,52 @@
+﻿<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <title>DevTracker — Настройки</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 760px; margin: 24px auto; padding: 0 16px; background: #111; color: #eee; }
+    input, select { padding: 8px; margin: 4px 0; width: 100%; box-sizing: border-box; }
+    button { padding: 8px 12px; margin-top: 8px; cursor: pointer; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; }
+    th, td { border-bottom: 1px solid #333; padding: 8px; text-align: left; }
+    .row { display: grid; grid-template-columns: 2fr 1fr auto; gap: 8px; align-items: end; }
+    .muted { color: #aaa; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <h1>DevTracker — настройки браузера</h1>
+  <p class="muted">Продуктивное время в браузере учитывается только для stepik.org и github.com (включая поддомены). Остальные домены из списка отправляются только в локальный DevTracker и не увеличивают продуктивное время. Приватные окна не отслеживаются. Полные URL и содержимое страниц не сохраняются.</p>
+
+  <label><input type="checkbox" id="enabled" /> Включить отслеживание</label>
+
+  <h3>Добавить домен</h3>
+  <div class="row">
+    <div>
+      <label>Домен</label>
+      <input id="domain" placeholder="docs.python.org" />
+    </div>
+    <div>
+      <label>Категория</label>
+      <select id="category">
+        <option>Documentation</option>
+        <option>Programming tutorials</option>
+        <option>Online courses</option>
+        <option>Developer communities</option>
+        <option>Other</option>
+      </select>
+    </div>
+    <div>
+      <button id="add">Добавить</button>
+    </div>
+  </div>
+
+  <h3>Разрешённые домены</h3>
+  <table>
+    <thead><tr><th>Домен</th><th>Категория</th><th></th></tr></thead>
+    <tbody id="list"></tbody>
+  </table>
+
+  <p class="muted" id="saved"></p>
+  <script src="options.js"></script>
+</body>
+</html>

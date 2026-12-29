@@ -1,0 +1,16 @@
+{
+  "name": "devtracker-miniapp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Telegram Mini App frontend for DevTracker",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "node --test \"tests/*.test.mjs\""
+  },
+  "devDependencies": {
+    "vite": "^8.4.6"
+  }
+}

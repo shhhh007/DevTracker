@@ -1,0 +1,259 @@
+﻿<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DevTracker — Панель</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">DT</div>
+        <div>
+          <div class="brand-name">DevTracker</div>
+          <div class="brand-sub">личная аналитика обучения</div>
+        </div>
+      </div>
+      <nav class="nav">
+        <button class="nav-item active" data-page="overview">Обзор</button>
+        <button class="nav-item" data-page="activity">Активность</button>
+        <button class="nav-item" data-page="projects">Проекты</button>
+        <button class="nav-item" data-page="browser">Браузер</button>
+        <button class="nav-item" data-page="weekly">Неделя</button>
+        <button class="nav-item" data-page="ai">AI-анализ</button>
+        <button class="nav-item" data-page="settings">Настройки</button>
+      </nav>
+      <div class="sidebar-foot">
+        <div class="pill" id="trackingPill">● отслеживание</div>
+        <div class="muted small">данные хранятся локально</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="pageTitle">Обзор</h1>
+          <p class="muted" id="pageSubtitle">Сводка за сегодня и текущая активность.</p>
+        </div>
+        <div class="topbar-right">
+          <div class="clock" id="clock"></div>
+          <button class="btn ghost" id="refreshBtn">Обновить</button>
+        </div>
+      </header>
+
+      <section class="page active" id="page-overview">
+        <div class="cards three-col">
+          <div class="card accent">
+            <div class="card-label">Продуктивно сегодня (всего)</div>
+            <div class="card-value" id="todayTotal">—</div>
+            <div class="card-meta" id="todayGoalMeta">Цель: —</div>
+            <div class="progress"><div class="progress-bar" id="todayGoalBar" style="width:0%"></div></div>
+          </div>
+          <div class="card">
+            <div class="card-label">VS Code</div>
+            <div class="card-value" id="todayCode">—</div>
+            <div class="card-meta muted">Visual Studio Code</div>
+          </div>
+          <div class="card">
+            <div class="card-label">PowerShell</div>
+            <div class="card-value" id="todayPowerShell">—</div>
+            <div class="card-meta muted">Windows PowerShell (не CMD)</div>
+          </div>
+          <div class="card">
+            <div class="card-label">Stepik</div>
+            <div class="card-value" id="todayStepik">—</div>
+            <div class="card-meta muted">stepik.org и поддомены</div>
+          </div>
+          <div class="card">
+            <div class="card-label">GitHub</div>
+            <div class="card-value" id="todayGithub">—</div>
+            <div class="card-meta muted">github.com и поддомены (в Zen)</div>
+          </div>
+          <div class="card">
+            <div class="card-label">Текущая активность</div>
+            <div class="card-value small" id="currentActivity">—</div>
+            <div class="card-meta muted" id="currentActivityMeta">ожидание данных</div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Активность за последние 7 дней</h2>
+              <span class="muted small">часы</span>
+            </div>
+            <div class="chart-wrap"><canvas id="weekChart"></canvas></div>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Распределение времени</h2>
+              <span class="muted small">сегодня</span>
+            </div>
+            <div class="chart-wrap"><canvas id="todayDonut"></canvas></div>
+            <div class="legend" id="todayLegend"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="page" id="page-activity">
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-head"><h2>Таймлайн (сегодня)</h2><span class="muted small">интервалы</span></div>
+            <div class="timeline" id="timeline"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><h2>По дням</h2><span class="muted small">продуктивные источники</span></div>
+            <div class="chart-wrap"><canvas id="dailyChart"></canvas></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="page" id="page-projects">
+        <div class="panel">
+          <div class="panel-head"><h2>Проекты</h2><span class="muted small">общее время</span></div>
+          <div class="chart-wrap"><canvas id="projectsChart"></canvas></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>Детали</h2></div>
+          <p class="muted small" style="margin-top:4px">Учитываются только продуктивные источники (VS Code, PowerShell, Stepik, GitHub). Группа «Без проекта» объединяет продуктивные интервалы без названия проекта (PowerShell, Stepik/GitHub или VS Code без открытой папки).</p>
+          <div class="table-wrap">
+            <table class="table">
+              <thead><tr><th>Проект</th><th>Время</th><th>Доля</th></tr></thead>
+              <tbody id="projectsTable"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="page" id="page-browser">
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-head"><h2>Домены браузера</h2><span class="muted small">все посещения; зелёный — продуктивные</span></div>
+            <div class="muted small" id="browserSummary" style="margin-bottom:8px"></div>
+            <div class="chart-wrap"><canvas id="domainsChart"></canvas></div>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><h2>Статистика посещений по доменам</h2><span class="muted small">реальные данные</span></div>
+            <div class="table-wrap">
+              <table class="table">
+                <thead><tr><th>Домен</th><th>Время</th><th>Статус продуктивности</th></tr></thead>
+                <tbody id="domainsTable"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>Справочник сайтов (websites)</h2><span class="muted small">отдельный список, не статистика времени</span></div>
+          <p class="muted small">Справочный список сайтов, добавленный вручную. Он не влияет на учёт времени и не заменяет таблицу посещений выше. Добавить сайт можно в разделе «Настройки».</p>
+          <div class="table-wrap">
+            <table class="table">
+              <thead><tr><th>Домен</th><th>Категория</th><th>Включён в справочнике</th></tr></thead>
+              <tbody id="websitesTable"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="page" id="page-weekly">
+        <div class="cards">
+          <div class="card">
+            <div class="card-label">За неделю</div>
+            <div class="card-value" id="weekTotal">—</div>
+            <div class="card-meta muted" id="weekRange">—</div>
+          </div>
+          <div class="card">
+            <div class="card-label">Среднее в день</div>
+            <div class="card-value" id="weekAvg">—</div>
+            <div class="card-meta muted">по активным дням</div>
+          </div>
+          <div class="card">
+            <div class="card-label">Самый продуктивный день</div>
+            <div class="card-value small" id="weekBest">—</div>
+            <div class="card-meta muted" id="weekBestMeta">—</div>
+          </div>
+          <div class="card">
+            <div class="card-label">Сравнение с прошлой неделей</div>
+            <div class="card-value small" id="weekDelta">—</div>
+            <div class="card-meta muted">разница общего времени</div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>Недельная динамика</h2></div>
+          <div class="chart-wrap"><canvas id="weeklyChart"></canvas></div>
+        </div>
+      </section>
+
+      <section class="page" id="page-ai">
+        <div class="panel">
+          <div class="panel-head"><h2>AI-анализ</h2><span class="muted small">локально агрегированные данные</span></div>
+          <div class="ai-box">
+            <p class="muted">AI-анализ использует только агрегированную статистику (время, проекты, домены). Исходный код, пароли и содержимое страниц не передаются.</p>
+            <div class="row-actions">
+              <button class="btn" id="runAiBtn">Сформировать анализ</button>
+              <span class="muted small" id="aiStatus"></span>
+            </div>
+            <div id="aiResult" class="ai-result muted">Анализ ещё не запускался.</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="page" id="page-settings">
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-head"><h2>Отслеживание</h2></div>
+            <div class="form">
+              <label>Цель в день (часы)<input type="number" id="goalHours" min="0" step="0.5" /></label>
+              <label>Таймаут простоя (секунды)<input type="number" id="idleTimeout" min="60" step="30" /></label>
+              <label class="check"><input type="checkbox" id="trackingEnabled" /> Отслеживание включено</label>
+              <button class="btn" id="saveSettingsBtn">Сохранить</button>
+              <div class="muted small" id="settingsSaved"></div>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-head"><h2>Интеграции</h2></div>
+            <div class="form">
+              <label>Telegram Bot Token<input type="password" id="tgToken" placeholder="необязательно" /></label>
+              <label>Telegram Chat ID<input type="text" id="tgChat" placeholder="необязательно" /></label>
+              <label>NVIDIA API Key<input type="password" id="nvidiaKey" placeholder="необязательно" /></label>
+              <p class="muted small">Секреты сохраняются в локальной конфигурации backend (не в исходном коде). Внешние интеграции необязательны.</p>
+              <div class="row-actions">
+                <button class="btn" id="saveIntegrationsBtn">Сохранить интеграции</button>
+                <button class="btn ghost" id="testTgBtn">Проверить Telegram</button>
+              </div>
+              <div class="muted small" id="integrationsSaved"></div>
+            </div>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>Добавить сайт для отслеживания</h2></div>
+          <div class="form row-form">
+            <label>Домен<input type="text" id="newDomain" placeholder="docs.python.org" /></label>
+            <label>Категория
+              <select id="newCategory">
+                <option>Documentation</option>
+                <option>Programming tutorials</option>
+                <option>Online courses</option>
+                <option>Developer communities</option>
+                <option>Other</option>
+              </select>
+            </label>
+            <button class="btn" id="addDomainBtn">Добавить</button>
+          </div>
+          <div class="muted small" id="domainSaved"></div>
+        </div>
+      </section>
+
+      <footer class="footer muted small">
+        DevTracker работает локально на 127.0.0.1. Данные активности не покидают компьютер без вашего явного включения интеграций.
+      </footer>
+    </main>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

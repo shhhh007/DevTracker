@@ -1,0 +1,22 @@
+﻿<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <title>DevTracker</title>
+  <style>
+    body { font-family: Arial, sans-serif; min-width: 260px; padding: 12px; background: #111; color: #eee; }
+    .row { margin: 8px 0; }
+    button { padding: 8px 10px; width: 100%; cursor: pointer; }
+    .muted { color: #aaa; font-size: 12px; }
+    .ok { color: #7dd97d; }
+  </style>
+</head>
+<body>
+  <h3 style="margin:0 0 8px 0;">DevTracker</h3>
+  <div class="row">Статус: <span id="status" class="ok">...</span></div>
+  <div class="row muted">Текущий домен: <span id="domain">-</span></div>
+  <div class="row"><button id="toggle">Вкл/Выкл отслеживание</button></div>
+  <div class="row"><button id="options">Настройки</button></div>
+  <script src="popup.js"></script>
+</body>
+</html>

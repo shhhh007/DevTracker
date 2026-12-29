@@ -1,0 +1,204 @@
+"""HTTP endpoints for Telegram Mini App (initData-protected) and local setup."""
+from __future__ import annotations
+
+import logging
+from contextlib import contextmanager
+from datetime import datetime
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
+
+from api import auth
+from api.external_guard import is_external_or_proxied
+from api.miniapp_auth import get_miniapp_context
+from devtracker import miniapp_stats as ms
+from devtracker.config import effective_config
+from devtracker.engine import get_engine
+from devtracker.miniapp_config import is_valid_miniapp_url, normalize_miniapp_url
+from telegram.bot import TelegramBot
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(dependencies=[Depends(get_miniapp_context)])
+local_router = APIRouter()
+
+
+_SAFE_400_DETAILS = {
+    "invalid_period",
+    "invalid_group",
+    "invalid_date",
+    "invalid_date_range",
+    "project_name_required",
+}
+
+
+@contextmanager
+def _handle_errors():
+    try:
+        yield
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        code = str(exc) if str(exc) in _SAFE_400_DETAILS else "invalid_request"
+        raise HTTPException(status_code=400, detail=code) from None
+    except Exception as exc:
+        # Never log str(exc): it could contain user data or query details.
+        logger.warning("Mini App request failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="internal_error") from None
+
+
+def _intervals():
+    return get_engine().intervals()
+
+
+def _live_snapshot():
+    engine = get_engine()
+    snap_fn = getattr(engine, "snapshot_current", None)
+    if not callable(snap_fn):
+        return None
+    try:
+        import time
+
+        snap = snap_fn(time.time())
+        if snap is not None and float(snap.end) > float(snap.start):
+            return snap
+    except Exception:
+        return None
+    return None
+
+
+@router.get("/api/miniapp/auth")
+def miniapp_auth_check(ctx: dict = Depends(get_miniapp_context)):
+    with _handle_errors():
+        return {
+            "ok": True,
+            "user": ms.format_user_profile(ctx.get("user")),
+            "timezone": ms.BERLIN_TZ.key,
+            "server_time": datetime.now(ms.BERLIN_TZ).isoformat(),
+            "version": "1.0.0",
+        }
+
+
+@router.get("/api/miniapp/home")
+def miniapp_home():
+    with _handle_errors():
+        return ms.build_home(_intervals(), live=_live_snapshot())
+
+
+@router.get("/api/miniapp/stats")
+def miniapp_stats(period: str = "7d", group: str = "day"):
+    with _handle_errors():
+        return ms.build_stats(_intervals(), period=period, group=group)
+
+
+@router.get("/api/miniapp/projects")
+def miniapp_projects():
+    with _handle_errors():
+        return ms.build_projects(_intervals())
+
+
+@router.get("/api/miniapp/project")
+def miniapp_project_detail(name: str | None = None):
+    with _handle_errors():
+        if name is None or not str(name).strip():
+            raise ValueError("project_name_required")
+        return ms.build_project_detail(_intervals(), name)
+
+
+@router.get("/api/miniapp/productivity")
+def miniapp_productivity(period: str = "7d"):
+    with _handle_errors():
+        return ms.build_productivity(_intervals(), period=period)
+
+
+@router.get("/api/miniapp/reports")
+def miniapp_reports(date: str | None = None, week_end: str | None = None):
+    with _handle_errors():
+        return ms.build_reports(_intervals(), date_str=date, week_end_str=week_end)
+
+
+@router.get("/api/miniapp/compare")
+def miniapp_compare(
+    start1: str | None = None,
+    end1: str | None = None,
+    start2: str | None = None,
+    end2: str | None = None,
+):
+    with _handle_errors():
+        if not (start1 and end1 and start2 and end2):
+            raise ValueError("invalid_date")
+        s1 = ms.parse_iso_date(start1)
+        e1 = ms.parse_iso_date(end1)
+        s2 = ms.parse_iso_date(start2)
+        e2 = ms.parse_iso_date(end2)
+        if (e1 - s1).days < 0 or (e2 - s2).days < 0:
+            raise ValueError("invalid_date_range")
+        if (e1 - s1).days > 366 or (e2 - s2).days > 366:
+            raise ValueError("invalid_date_range")
+        return ms.build_period_comparison(_intervals(), s1, e1, s2, e2)
+
+
+@router.get("/api/miniapp/settings")
+def miniapp_settings(request: Request, ctx: dict = Depends(get_miniapp_context)):
+    with _handle_errors():
+        return ms.build_settings_info(request, ctx)
+
+
+# ---------------------------------------------------------------------------
+# Local-only management endpoints (loopback only, never reachable from tunnel
+# for remote callers because auth.is_local_request checks client host).
+# ---------------------------------------------------------------------------
+
+def _local_guard(request: Request):
+    if not auth.is_local_request(request) or is_external_or_proxied(request):
+        return JSONResponse(status_code=403, content={"detail": "forbidden: not local"})
+    return None
+
+
+@local_router.get("/api/miniapp-local/status")
+def miniapp_local_status(request: Request):
+    denied = _local_guard(request)
+    if denied is not None:
+        return denied
+    cfg = effective_config()
+    raw_url = normalize_miniapp_url(getattr(cfg, "miniapp_url", ""))
+    valid = is_valid_miniapp_url(raw_url)
+    token_cfg = bool(
+        getattr(cfg, "telegram_bot_token", "") and getattr(cfg, "telegram_chat_id", "")
+    )
+    return {
+        "miniapp_url": raw_url,
+        "miniapp_url_valid": valid,
+        "miniapp_configured": valid and token_cfg,
+        "telegram_configured": token_cfg,
+        "auth_ttl_seconds": int(getattr(cfg, "miniapp_auth_ttl_seconds", 86400) or 86400),
+        "menu_button_text": "DevTracker",
+        "url_source_note": "Set via MINIAPP_URL in .env or POST /api/config (miniapp_url)",
+    }
+
+
+@local_router.post("/api/miniapp-local/setup-menu")
+async def miniapp_local_setup_menu(request: Request):
+    denied = _local_guard(request)
+    if denied is not None:
+        return denied
+    payload = {}
+    try:
+        raw = await request.body()
+        if raw:
+            import json
+
+            parsed = json.loads(raw.decode("utf-8"))
+            if isinstance(parsed, dict):
+                payload = parsed
+    except Exception:
+        return JSONResponse(status_code=400, content={"detail": "invalid json"})
+
+    try:
+        bot = TelegramBot()
+        if payload.get("clear") is True:
+            return bot.clear_miniapp_menu()
+        return bot.setup_miniapp_menu()
+    except Exception as exc:
+        logger.warning("Mini App menu setup error (%s)", type(exc).__name__)
+        return {"ok": False, "error": "menu_setup_failed"}
