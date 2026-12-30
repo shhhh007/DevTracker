@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   renderHome,
   renderStats,
+  renderDays,
+  renderDayDetail,
   renderProjects,
   renderProjectDetail,
   renderProductivity,
@@ -12,7 +14,17 @@ import {
   renderErrorState,
 } from "../src/views.js";
 import { DEFAULT_PREFS } from "../src/storage.js";
-import { formatDuration, formatDeltaPercent, formatSignedDuration, pluralizeRu, escapeHtml } from "../src/format.js";
+import {
+  formatDuration,
+  formatHours,
+  formatDeltaPercent,
+  formatSignedDuration,
+  pluralizeRu,
+  escapeHtml,
+  addDaysIso,
+  mondayOfWeekIso,
+  weekdayShortRu,
+} from "../src/format.js";
 
 const prefs = { ...DEFAULT_PREFS };
 
@@ -376,4 +388,181 @@ test("renderSettings displays statuses, display prefs and never secrets", () => 
   assert.ok(loadHtml.includes("skeleton"));
   const errCard = renderErrorState(new Error("network down"));
   assert.ok(errCard.includes("Нет связи с сервером"));
+});
+
+function sampleDay(overrides = {}) {
+  return {
+    date: "2025-05-12",
+    timezone: "Europe/Berlin",
+    total_seconds: 7200,
+    productive_seconds: 5400,
+    other_seconds: 1800,
+    by_app: [
+      { app: "Code", total_seconds: 3600 },
+      { app: "Zen Browser", total_seconds: 3600 },
+    ],
+    by_domain: [
+      { domain: "", total_seconds: 3600 },
+      { domain: "github.com", total_seconds: 1800 },
+      { domain: "youtube.com", total_seconds: 1800 },
+    ],
+    by_project: [
+      { project: "DevTracker", total_seconds: 3600 },
+      { project: "", total_seconds: 3600 },
+    ],
+    intervals: [
+      { start: 0, end: 3600, start_hm: "09:00", end_hm: "10:00", duration_seconds: 3600, app: "Code", domain: "", project: "DevTracker", source: "vscode", productive: true },
+      { start: 3600, end: 5400, start_hm: "10:00", end_hm: "10:30", duration_seconds: 1800, app: "Zen Browser", domain: "github.com", project: "", source: "github", productive: true },
+      { start: 5400, end: 7200, start_hm: "10:30", end_hm: "11:00", duration_seconds: 1800, app: "Zen Browser", domain: "youtube.com", project: "", source: null, productive: false },
+    ],
+    ...overrides,
+  };
+}
+
+test("day helpers: formatHours, addDaysIso, mondayOfWeekIso, weekdayShortRu", () => {
+  assert.equal(formatHours(0), "0,0 ч");
+  assert.equal(formatHours(7200), "2,0 ч");
+  assert.equal(formatHours(5400), "1,5 ч");
+  assert.equal(formatHours(1800), "0,5 ч");
+  assert.equal(addDaysIso("2025-05-12", -6), "2025-05-06");
+  assert.equal(addDaysIso("2025-05-31", 1), "2025-06-01");
+  assert.equal(addDaysIso("bad", 1), "");
+  assert.equal(mondayOfWeekIso("2025-05-12"), "2025-05-12"); // Monday
+  assert.equal(mondayOfWeekIso("2025-05-18"), "2025-05-12"); // Sunday of same week
+  assert.equal(weekdayShortRu("2025-05-12"), "пн");
+  assert.equal(weekdayShortRu("bad"), "");
+});
+
+test("renderDays shows week strip with has-data / no-data / error states, today highlight and nav buttons", () => {
+  const data = {
+    week_start: "2025-05-05",
+    today_iso: "2025-05-07",
+    days: [
+      { date: "2025-05-05", total_seconds: 7200, productive_seconds: 3600, has_data: true, error: "" },
+      { date: "2025-05-06", total_seconds: 0, productive_seconds: 0, has_data: false, error: "" },
+      { date: "2025-05-07", total_seconds: 1800, productive_seconds: 1800, has_data: true, error: "" },
+      { date: "2025-05-08", total_seconds: 0, productive_seconds: 0, has_data: false, error: "Нет связи с сервером" },
+      { date: "2025-05-09", total_seconds: 0, productive_seconds: 0, has_data: false, error: "" },
+      { date: "2025-05-10", total_seconds: 0, productive_seconds: 0, has_data: false, error: "" },
+      { date: "2025-05-11", total_seconds: 0, productive_seconds: 0, has_data: false, error: "" },
+    ],
+  };
+  const html = renderDays(data, { todayIso: "2025-05-07" });
+  assert.ok(html.includes('data-screen="days"'));
+  assert.ok(html.includes('data-week-start="2025-05-05"'));
+  assert.ok(html.includes("05.05 — 11.05"));
+  assert.equal((html.match(/data-action="open-day"/g) || []).length, 7, "every day cell navigates to day detail");
+  for (const date of ["2025-05-05", "2025-05-06", "2025-05-07", "2025-05-11"]) {
+    assert.ok(html.includes(`data-date="${date}"`), `cell for ${date} present`);
+    assert.ok(html.includes(`data-value="${date}"`));
+  }
+  assert.ok(html.includes('data-day-state="has-data"'));
+  assert.ok(html.includes('data-day-state="no-data"'));
+  assert.ok(html.includes('data-day-state="error"'));
+  assert.ok(/state-has-data is-today[^>]*data-date="2025-05-07"/.test(html), "today cell highlighted");
+  // Total hours and productive hours shown separately (formatHours).
+  assert.ok(html.includes("2,0 ч"), "total hours for 2025-05-05");
+  assert.ok(html.includes("1,0 ч"), "productive hours for 2025-05-05");
+  assert.ok(html.includes("нет данных"), "no-data day is labelled for screen readers");
+  assert.ok(html.includes("Ошибка"), "failed day shows error label");
+  assert.ok(html.includes("Нет связи"), "failed day shows productive error label");
+  assert.ok(html.includes('data-action="days-prev"'));
+  assert.ok(html.includes('data-action="days-current"'));
+  assert.ok(html.includes('data-action="days-next" disabled'), "cannot go to a future week");
+  assert.ok(html.includes("Текущая неделя"));
+
+  const pastHtml = renderDays({ ...data, week_start: "2025-04-28" }, { todayIso: "2025-05-07" });
+  assert.ok(pastHtml.includes('data-week-start="2025-04-28"'));
+  assert.ok(!pastHtml.includes('data-action="days-next" disabled'), "next week enabled for past weeks");
+  assert.ok(!pastHtml.includes("Текущая неделя"));
+
+  const emptyHtml = renderDays({ week_start: "2025-05-05", today_iso: "2025-05-07", days: [] }, {});
+  assert.ok(emptyHtml.includes('data-screen="days"'));
+  assert.ok(!emptyHtml.includes('data-action="open-day"'));
+});
+
+test("renderDayDetail shows hero totals, breakdowns, filters and timeline with productivity flags", () => {
+  const html = renderDayDetail(sampleDay(), {});
+  assert.ok(html.includes('data-screen="day-detail"'));
+  assert.ok(html.includes('data-date="2025-05-12"'));
+  // Hero: total / productive / other hours + share + timezone.
+  assert.ok(html.includes("2,0 ч"));
+  assert.ok(html.includes("Продуктивно:"));
+  assert.ok(html.includes("1,5 ч"));
+  assert.ok(html.includes("Остальное:"));
+  assert.ok(html.includes("0,5 ч"));
+  assert.ok(html.includes("75%"), "productive share");
+  assert.ok(html.includes("Europe/Berlin"));
+  // Filters: app / site / project selects with __none__ sentinel for empty values.
+  assert.ok(html.includes('id="day-filter-app"'));
+  assert.ok(html.includes('data-action-change="day-filter-domain"'));
+  assert.ok(html.includes('id="day-filter-project"'));
+  assert.ok(html.includes('value="__none__">Без сайта'));
+  assert.ok(html.includes('value="__none__">Без проекта'));
+  assert.ok(!html.includes("Без приложения"), "all intervals have an app, so no sentinel option");
+  assert.ok(html.includes('value="github.com"'));
+  assert.ok(html.includes('value="DevTracker"'));
+  assert.ok(html.includes('value="Code"'));
+  assert.ok(html.includes("Показано интервалов: 3"));
+  // Timeline: all 3 intervals with times, titles and productivity flags.
+  assert.equal((html.match(/data-interval-index=/g) || []).length, 3);
+  assert.ok(html.includes("09:00–10:00"));
+  assert.ok(html.includes("DevTracker"), "project title for vscode interval");
+  assert.ok(html.includes("github.com"), "domain title for interval without project");
+  assert.ok(html.includes("youtube.com"), "non-productive domain still listed in timeline");
+  assert.ok(html.includes("prod-tag-off"));
+  assert.ok(html.includes("Не продуктивно"));
+  // Breakdowns by app / domain / project; empty labels fall back to friendly names.
+  assert.ok(html.includes("Приложения"));
+  assert.ok(html.includes("Сайты"));
+  assert.ok(html.includes("Проекты"));
+  assert.ok(html.includes("Без проекта"), "empty project row labelled");
+  assert.ok(html.includes("Без сайта"), "empty domain row labelled");
+  assert.ok(html.includes("50%"), "breakdown share percent");
+});
+
+test("renderDayDetail filters timeline by app/site/project incl. __none__ sentinel and resets", () => {
+  const byDomain = renderDayDetail(sampleDay(), { dayFilterDomain: "github.com" });
+  assert.ok(byDomain.includes("Показано интервалов: 1"));
+  assert.equal((byDomain.match(/data-interval-index=/g) || []).length, 1);
+  assert.ok(byDomain.includes('value="github.com" selected'));
+  assert.ok(byDomain.includes('data-action="clear-day-filters"'), "reset button shown while filter active");
+
+  const noProject = renderDayDetail(sampleDay(), { dayFilterProject: "__none__" });
+  assert.ok(noProject.includes("Показано интервалов: 2"), "only intervals without project");
+  assert.equal((noProject.match(/data-interval-index=/g) || []).length, 2);
+
+  const byApp = renderDayDetail(sampleDay(), { dayFilterApp: "Code" });
+  assert.ok(byApp.includes("Показано интервалов: 1"));
+
+  const noMatch = renderDayDetail(sampleDay(), { dayFilterApp: "NoSuchApp" });
+  assert.ok(noMatch.includes("Показано интервалов: 0"));
+  assert.ok(noMatch.includes("Ничего не найдено"));
+});
+
+test("renderDayDetail empty day shows empty states without invented numbers", () => {
+  const html = renderDayDetail(
+    sampleDay({ total_seconds: 0, productive_seconds: 0, other_seconds: 0, by_app: [], by_domain: [], by_project: [], intervals: [] }),
+    {}
+  );
+  assert.ok(html.includes('data-screen="day-detail"'));
+  assert.ok(html.includes("0,0 ч"));
+  assert.ok(html.includes("Данных за этот день нет"));
+  assert.ok(html.includes("Нет интервалов за день"));
+  assert.ok(html.includes("Показано интервалов: 0"));
+});
+
+test("renderDayDetail escapes malicious app/project/domain values", () => {
+  const evil = sampleDay({
+    by_app: [{ app: "<script>alert(1)</script>", total_seconds: 7200 }],
+    by_project: [{ project: "<img src=x onerror=alert(1)>", total_seconds: 7200 }],
+    intervals: [
+      { start: 0, end: 3600, start_hm: "09:00", end_hm: "10:00", duration_seconds: 3600, app: "<script>alert(1)</script>", domain: '"><svg onload=alert(1)>', project: "<img src=x onerror=alert(1)>", source: "vscode", productive: true },
+    ],
+  });
+  const html = renderDayDetail(evil, {});
+  assert.ok(!html.includes("<script>alert(1)</script>"), "raw script tag must be escaped");
+  assert.ok(!html.includes("<img src=x onerror=alert(1)>"), "raw img payload must be escaped");
+  assert.ok(!html.includes('"><svg onload=alert(1)>'), "attribute breakout payload must be escaped");
+  assert.ok(html.includes("&lt;script&gt;"));
 });

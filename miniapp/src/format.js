@@ -32,6 +32,13 @@ export function formatDuration(seconds, { compact = true } = {}) {
   return compact ? "<1 мин" : "меньше минуты";
 }
 
+export function formatHours(seconds, digits = 1) {
+  const h = toNum(seconds) / 3600;
+  const factor = 10 ** digits;
+  const rounded = Math.round(h * factor) / factor;
+  return `${rounded.toFixed(digits).replace(".", ",")} ч`;
+}
+
 export function formatHm(hmString, secondsFallback) {
   if (typeof hmString === "string" && hmString.trim()) return hmString;
   return formatDuration(secondsFallback, { compact: false });
@@ -105,6 +112,28 @@ export function formatDateWithWeekday(iso) {
   const d = parseIsoLocal(iso);
   if (!d) return String(iso || "—");
   return `${d.getDate()} ${MONTHS_RU[d.getMonth()]}, ${WEEKDAYS_RU[d.getDay()]}`;
+}
+
+export function weekdayShortRu(iso) {
+  const d = parseIsoLocal(iso);
+  return d ? WEEKDAYS_RU[d.getDay()] : "";
+}
+
+export function addDaysIso(iso, deltaDays) {
+  const d = parseIsoLocal(iso);
+  if (!d) return "";
+  d.setDate(d.getDate() + Number(deltaDays || 0));
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export function mondayOfWeekIso(iso) {
+  const d = parseIsoLocal(iso);
+  if (!d) return "";
+  const dow = (d.getDay() + 6) % 7; // Monday = 0
+  return addDaysIso(iso, -dow);
 }
 
 export function relativeDayLabel(iso, todayIso) {

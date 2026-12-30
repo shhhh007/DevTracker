@@ -288,6 +288,7 @@ export function createApiClient({
     request,
     auth: () => request("/api/miniapp/auth"),
     home: () => request("/api/miniapp/home"),
+    day: (date) => request("/api/miniapp/day", { query: { date } }),
     stats: (period = "7d", group = "day") =>
       request("/api/miniapp/stats", { query: { period, group } }),
     projects: () => request("/api/miniapp/projects"),

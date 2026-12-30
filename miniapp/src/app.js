@@ -3,11 +3,13 @@
 // unit-testable in Node (browser host lives in main.js).
 import { createApiClient, describeError } from "./api.js";
 import { createPrefsStore, DEFAULT_PREFS } from "./storage.js";
-import { parseIsoLocal } from "./format.js";
+import { parseIsoLocal, addDaysIso, mondayOfWeekIso, formatDateWithWeekday } from "./format.js";
 import {
   SECTION_TITLES,
   renderHome,
   renderStats,
+  renderDays,
+  renderDayDetail,
   renderProjects,
   renderProjectDetail,
   renderProductivity,
@@ -17,7 +19,7 @@ import {
   renderErrorState,
 } from "./views.js";
 
-export const ROUTES = ["home", "stats", "projects", "productivity", "reports", "settings"];
+export const ROUTES = ["home", "stats", "days", "projects", "productivity", "reports", "settings"];
 
 export function normalizeRouteName(name) {
   return ROUTES.includes(name) ? name : "home";
@@ -28,6 +30,14 @@ export function parseRoute(hash) {
   const trimmed = raw.startsWith("/") ? raw.slice(1) : raw;
   if (!trimmed) return { name: "home" };
   const [head, ...rest] = trimmed.split("/");
+  if (head === "days") {
+    return { name: "days" };
+  }
+  if (head === "day" && rest.length) {
+    const date = rest.join("/");
+    if (parseIsoLocal(date)) return { name: "day", date };
+    return { name: "days" };
+  }
   if (head === "project" && rest.length) {
     let name = rest.join("/");
     try {
@@ -53,23 +63,21 @@ export function routeToHash(route) {
   if (route.name === "project") {
     return `#/project/${encodeURIComponent(route.projectName)}`;
   }
+  if (route.name === "day") {
+    return `#/day/${route.date}`;
+  }
   return `#/${normalizeRouteName(route.name)}`;
 }
 
 export function navSectionForRoute(route) {
   if (route.name === "project") return "projects";
+  if (route.name === "day") return "days";
   if (route.name === "settings") return "";
   return normalizeRouteName(route.name);
 }
 
 export function shiftIsoDate(iso, deltaDays) {
-  const d = parseIsoLocal(iso);
-  if (!d) return "";
-  d.setDate(d.getDate() + Number(deltaDays || 0));
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
+  return addDaysIso(iso, deltaDays);
 }
 
 export function todayBerlinIso(now = new Date()) {
@@ -135,6 +143,7 @@ export class MiniAppController {
     this.currentDataKey = null;
     this.loading = false;
 
+    const todayIso = todayBerlinIso(new Date(this.nowFn()));
     this.ui = {
       statsPeriod: "7d",
       statsGroup: "day",
@@ -145,7 +154,11 @@ export class MiniAppController {
       reportTab: "daily",
       reportDate: "",
       reportWeekEnd: "",
-      todayIso: todayBerlinIso(new Date(this.nowFn())),
+      todayIso,
+      daysWeekStart: mondayOfWeekIso(todayIso),
+      dayFilterApp: "",
+      dayFilterDomain: "",
+      dayFilterProject: "",
     };
 
     this.compareState = {
@@ -213,6 +226,8 @@ export class MiniAppController {
     let nextRoute;
     if (name === "project" || name === "projectsDetail") {
       nextRoute = { name: "project", projectName: String(param || "") };
+    } else if (name === "day") {
+      nextRoute = { name: "day", date: String(param || "") };
     } else {
       nextRoute = { name: normalizeRouteName(name) };
     }
@@ -227,6 +242,9 @@ export class MiniAppController {
     if (this.route.name === "project") {
       return this.navigate("projects");
     }
+    if (this.route.name === "day") {
+      return this.navigate("days");
+    }
     return Promise.resolve();
   }
 
@@ -236,7 +254,7 @@ export class MiniAppController {
     const isRouteChange = this.lastRouteHash !== routeHash;
     this.lastRouteHash = routeHash;
     this.route = next;
-    const isDetail = next.name === "project";
+    const isDetail = next.name === "project" || next.name === "day";
     const section = navSectionForRoute(next);
     this._syncChrome(next, section, isDetail);
     if (isRouteChange && typeof this.host.scrollToTop === "function") {
@@ -246,13 +264,20 @@ export class MiniAppController {
   }
 
   _syncChrome(route, section, isDetail) {
-    let title = SECTION_TITLES[normalizeRouteName(route.name === "project" ? "projects" : route.name)];
+    const baseName =
+      route.name === "project" ? "projects" : route.name === "day" ? "days" : normalizeRouteName(route.name);
+    let title = SECTION_TITLES[baseName];
     let sub = "Аналитика активности";
     if (route.name === "project") {
       title = "Проект";
       sub = route.projectName;
+    } else if (route.name === "day") {
+      title = "День";
+      sub = formatDateWithWeekday(route.date);
     } else if (route.name === "home") {
       sub = `Сегодня · ${this.ui.todayIso}`;
+    } else if (route.name === "days") {
+      sub = "Общее и продуктивное время по дням";
     }
     if (typeof this.host.setHeader === "function") {
       this.host.setHeader(title, sub, { showBack: isDetail });
@@ -279,6 +304,20 @@ export class MiniAppController {
           fetcher: () => this.api.home(),
           render: (d) => renderHome(d, this.prefs),
           label: "Главная",
+        };
+      case "days":
+        return {
+          key: `days:${this.ui.daysWeekStart || ""}`,
+          fetcher: () => this._fetchDays(this.ui.daysWeekStart),
+          render: (d) => renderDays(d, this.ui),
+          label: "Дни",
+        };
+      case "day":
+        return {
+          key: `day:${r.date}`,
+          fetcher: () => this.api.day(r.date),
+          render: (d) => renderDayDetail(d, this.ui),
+          label: `День ${r.date}`,
         };
       case "stats": {
         const p = this.ui.statsPeriod || "7d";
@@ -338,6 +377,69 @@ export class MiniAppController {
           label: "Главная",
         };
     }
+  }
+
+  // Fetch a full Monday..Sunday week. Days are cached individually under the
+  // same `day:<date>` keys used by the day detail route, so opening a day and
+  // coming back to the week strip does not refetch it within the TTL.
+  async _fetchDays(weekStartIso) {
+    const dates = [];
+    for (let i = 0; i < 7; i += 1) {
+      dates.push(shiftIsoDate(weekStartIso, i));
+    }
+    const now = this.nowFn();
+    const entries = dates.map((date) => {
+      const cached = this.cache.get(`day:${date}`);
+      if (cached && now - cached.ts < this.cacheTtlMs) {
+        return { date, data: cached.data, error: null };
+      }
+      return { date, data: null, error: null };
+    });
+
+    const missing = entries.filter((e) => !e.data).map((e) => e.date);
+    if (missing.length) {
+      const results = await Promise.all(
+        missing.map(async (date) => {
+          try {
+            const data = await this.api.day(date);
+            this.cache.set(`day:${date}`, { data, ts: this.nowFn() });
+            return { date, data, error: null };
+          } catch (err) {
+            return { date, data: null, error: err };
+          }
+        })
+      );
+      const byDate = new Map(results.map((r) => [r.date, r]));
+      for (const entry of entries) {
+        if (!entry.data && byDate.has(entry.date)) {
+          const res = byDate.get(entry.date);
+          entry.data = res.data;
+          entry.error = res.error;
+        }
+      }
+    }
+
+    const loaded = entries.filter((e) => e.data);
+    if (!loaded.length && entries.length) {
+      const failed = entries.find((e) => e.error);
+      if (failed) throw failed.error;
+    }
+
+    return {
+      week_start: weekStartIso,
+      today_iso: this.ui.todayIso,
+      days: entries.map((e) => {
+        const d = e.data || {};
+        const total = Number(d.total_seconds) || 0;
+        return {
+          date: e.date,
+          total_seconds: total,
+          productive_seconds: Number(d.productive_seconds) || 0,
+          has_data: total > 0,
+          error: e.error ? describeError(e.error).title : "",
+        };
+      }),
+    };
   }
 
   _ensureReportDefaults(d) {
@@ -598,6 +700,37 @@ export class MiniAppController {
         break;
       }
 
+      case "open-day": {
+        const date = dataset.date || value;
+        if (date && parseIsoLocal(date)) return this.navigate("day", date);
+        break;
+      }
+
+      case "days-prev":
+        if (this.ui.daysWeekStart) {
+          this.ui.daysWeekStart = shiftIsoDate(this.ui.daysWeekStart, -7);
+          return this._loadForRoute();
+        }
+        break;
+
+      case "days-next":
+        if (this.ui.daysWeekStart && this.ui.daysWeekStart < mondayOfWeekIso(this.ui.todayIso)) {
+          this.ui.daysWeekStart = shiftIsoDate(this.ui.daysWeekStart, 7);
+          return this._loadForRoute();
+        }
+        break;
+
+      case "days-current":
+        this.ui.daysWeekStart = mondayOfWeekIso(this.ui.todayIso);
+        return this._loadForRoute();
+
+      case "clear-day-filters":
+        this.ui.dayFilterApp = "";
+        this.ui.dayFilterDomain = "";
+        this.ui.dayFilterProject = "";
+        this._renderCurrentFromCacheOnly();
+        break;
+
       case "set-report-tab":
         if (["daily", "weekly", "compare", "best"].includes(value)) {
           this.ui.reportTab = value;
@@ -673,6 +806,20 @@ export class MiniAppController {
       if (value && parseIsoLocal(value)) {
         this.ui.reportWeekEnd = value;
         return this._loadForRoute();
+      }
+      return undefined;
+    }
+    if (
+      targetId === "day-filter-app" ||
+      targetId === "day-filter-domain" ||
+      targetId === "day-filter-project"
+    ) {
+      const v = value == null ? "" : String(value);
+      if (targetId === "day-filter-app") this.ui.dayFilterApp = v;
+      else if (targetId === "day-filter-domain") this.ui.dayFilterDomain = v;
+      else this.ui.dayFilterProject = v;
+      if (this.route.name === "day" && this.currentData) {
+        this._renderCurrentFromCacheOnly();
       }
       return undefined;
     }

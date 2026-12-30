@@ -276,6 +276,7 @@ export function bootstrapMiniApp({ win = window, doc = document } = {}) {
       controller.handleAction(action, {
         value: actionEl.getAttribute("data-value") ?? ds.value,
         project: actionEl.getAttribute("data-project") ?? ds.project,
+        date: actionEl.getAttribute("data-date") ?? ds.date,
         reportKind: actionEl.getAttribute("data-report-kind") ?? ds.reportKind,
       });
     }

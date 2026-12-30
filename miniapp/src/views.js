@@ -3,6 +3,7 @@ import {
   escapeHtml,
   escapeAttr,
   formatDuration,
+  formatHours,
   formatHm,
   formatSignedDuration,
   formatPercent,
@@ -10,6 +11,9 @@ import {
   formatDateShort,
   formatDateFull,
   formatDateWithWeekday,
+  weekdayShortRu,
+  addDaysIso,
+  mondayOfWeekIso,
   relativeDayLabel,
   pluralizeRu,
   projectDisplayName,
@@ -27,6 +31,7 @@ import {
 export const SECTION_TITLES = {
   home: "Главная",
   stats: "Статистика",
+  days: "Дни",
   projects: "Проекты",
   productivity: "Продуктивность",
   reports: "Отчёты",
@@ -562,6 +567,268 @@ export function renderProjectDetail(data) {
       <div class="card-head"><h2 class="card-title">История активности</h2><span class="card-meta">${(data.history || []).length}</span></div>
       ${eventsListHtml(data.history || [], { limit: 50 })}
     </section>
+  </div>`;
+}
+
+// ---------------------------------------------------------------------------
+// 3a. Дни (неделя) и день (детали по дате)
+// ---------------------------------------------------------------------------
+
+const NO_VALUE_SENTINEL = "__none__";
+
+function breakdownRows(rows, labelKey, { total = 0, limit = 8, mono = false, noneLabel = "Без проекта" } = {}) {
+  const list = (Array.isArray(rows) ? rows : []).slice(0, limit);
+  if (!list.length) {
+    return `<div class="muted-center">Нет данных</div>`;
+  }
+  return `<div class="simple-list">${list
+    .map((row) => {
+      const raw = String(row?.[labelKey] ?? "").trim();
+      const name = raw || noneLabel;
+      const secs = Number(row?.total_seconds) || 0;
+      const pct = total > 0 ? formatPercent((100 * secs) / total, 0) : "0%";
+      const nameHtml = mono
+        ? `<span class="mono-sm">${escapeHtml(name)}</span>`
+        : escapeHtml(name);
+      return `<div class="simple-row">${nameHtml}<span class="row-val"><strong>${escapeHtml(
+        formatDuration(secs)
+      )}</strong><span class="row-pct">${pct}</span></span></div>`;
+    })
+    .join("")}</div>`;
+}
+
+function uniqueFilterValues(intervals, key) {
+  const values = new Set();
+  let hasNone = false;
+  for (const iv of intervals || []) {
+    const raw = String(iv?.[key] ?? "").trim();
+    if (raw) values.add(raw);
+    else hasNone = true;
+  }
+  return {
+    items: [...values].sort((a, b) => a.localeCompare(b, "ru")),
+    hasNone,
+  };
+}
+
+function dayFilterSelect({ id, label, values, active, noneLabel }) {
+  const opts = [`<option value=""${active === "" ? " selected" : ""}>Все</option>`];
+  if (values.hasNone) {
+    opts.push(
+      `<option value="${NO_VALUE_SENTINEL}"${active === NO_VALUE_SENTINEL ? " selected" : ""}>${escapeHtml(
+        noneLabel
+      )}</option>`
+    );
+  }
+  for (const value of values.items) {
+    opts.push(
+      `<option value="${escapeAttr(value)}"${active === value ? " selected" : ""}>${escapeHtml(value)}</option>`
+    );
+  }
+  return `<label class="day-filter"><span class="day-filter-label">${escapeHtml(
+    label
+  )}</span><select id="${id}" class="input day-filter-select" data-action-change="${id}">${opts.join(
+    ""
+  )}</select></label>`;
+}
+
+export function renderDays(data, ui) {
+  const weekStart = data?.week_start || "";
+  const todayIso = data?.today_iso || ui?.todayIso || "";
+  const days = Array.isArray(data?.days) ? data.days : [];
+  const weekEnd = addDaysIso(weekStart, 6);
+  const isCurrentWeek = Boolean(weekStart) && mondayOfWeekIso(todayIso) === weekStart;
+  const canPrev = Boolean(weekStart);
+  const canNext = Boolean(weekStart) && !isCurrentWeek;
+
+  const cells = days
+    .map((d) => {
+      const date = d?.date || "";
+      const total = Number(d?.total_seconds) || 0;
+      const productive = Number(d?.productive_seconds) || 0;
+      const hasError = Boolean(d?.error);
+      const state = hasError ? "error" : total > 0 ? "has-data" : "no-data";
+      const isToday = Boolean(todayIso && date === todayIso);
+      const dayNum = date.slice(8, 10).replace(/^0/, "") || "—";
+      const totalLabel = hasError ? "Ошибка" : formatHours(total);
+      const prodLabel = hasError ? "Нет связи" : total > 0 ? formatHours(productive) : "—";
+      const stateLabel = state === "no-data" ? " — нет данных" : state === "error" ? " — ошибка загрузки" : "";
+      return `<button type="button" class="day-cell state-${state}${isToday ? " is-today" : ""}" data-action="open-day" data-date="${escapeAttr(
+        date
+      )}" data-value="${escapeAttr(date)}" data-day-state="${state}" aria-label="${escapeAttr(
+        `${formatDateWithWeekday(date)}${stateLabel}`
+      )}">
+        <span class="day-week">${escapeHtml(weekdayShortRu(date))}</span>
+        <span class="day-num">${escapeHtml(dayNum)}</span>
+        <span class="day-total">${escapeHtml(totalLabel)}</span>
+        <span class="day-prod">${escapeHtml(prodLabel)}</span>
+      </button>`;
+    })
+    .join("");
+
+  const chevronLeft = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>`;
+  const chevronRight = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>`;
+
+  return `<div class="view-anim space-y" data-screen="days" data-week-start="${escapeAttr(weekStart)}">
+    <section class="card">
+      <div class="days-toolbar">
+        <button type="button" class="icon-btn" data-action="days-prev" ${canPrev ? "" : "disabled"} aria-label="Предыдущая неделя" title="Предыдущая неделя">${chevronLeft}</button>
+        <div class="week-label">
+          <div class="week-range">${escapeHtml(formatDateShort(weekStart))} — ${escapeHtml(formatDateShort(weekEnd))}</div>
+          <div class="muted-xs">${isCurrentWeek ? "Текущая неделя" : ""}</div>
+        </div>
+        <button type="button" class="icon-btn" data-action="days-next" ${canNext ? "" : "disabled"} aria-label="Следующая неделя" title="Следующая неделя">${chevronRight}</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-action="days-current">Текущая</button>
+      </div>
+    </section>
+    <section class="card">
+      <div class="card-head">
+        <h2 class="card-title">Дни недели</h2>
+        <span class="card-meta">общее · продуктивное</span>
+      </div>
+      <div class="days-grid">${cells}</div>
+      <div class="hint-line">Верхнее число — общее время, нижнее — продуктивное. Затемнённые дни — без данных. Нажмите на день, чтобы открыть детальную статистику.</div>
+    </section>
+  </div>`;
+}
+
+export function renderDayDetail(data, ui) {
+  const d = data || {};
+  const total = Number(d.total_seconds) || 0;
+  const productive = Number(d.productive_seconds) || 0;
+  const other = Number(d.other_seconds) || 0;
+  const share = total > 0 ? (100 * productive) / total : 0;
+
+  const rawApp = ui?.dayFilterApp || "";
+  const rawDomain = ui?.dayFilterDomain || "";
+  const rawProject = ui?.dayFilterProject || "";
+  const matchApp = rawApp === NO_VALUE_SENTINEL ? "" : rawApp;
+  const matchDomain = rawDomain === NO_VALUE_SENTINEL ? "" : rawDomain;
+  const matchProject = rawProject === NO_VALUE_SENTINEL ? "" : rawProject;
+  const filtersActive = Boolean(rawApp || rawDomain || rawProject);
+
+  const allIntervals = Array.isArray(d.intervals) ? d.intervals : [];
+  const intervals = allIntervals.filter((iv) => {
+    const app = String(iv?.app ?? "").trim();
+    const domain = String(iv?.domain ?? "").trim();
+    const project = String(iv?.project ?? "").trim();
+    if (rawApp && app !== matchApp) return false;
+    if (rawDomain && domain !== matchDomain) return false;
+    if (rawProject && project !== matchProject) return false;
+    return true;
+  });
+  const filteredSeconds = intervals.reduce(
+    (sum, iv) => sum + (Number(iv?.duration_seconds) || 0),
+    0
+  );
+
+  const appValues = uniqueFilterValues(allIntervals, "app");
+  const domainValues = uniqueFilterValues(allIntervals, "domain");
+  const projectValues = uniqueFilterValues(allIntervals, "project");
+
+  const filtersHtml = `<div class="day-filters">
+    ${dayFilterSelect({ id: "day-filter-app", label: "Приложение", values: appValues, active: rawApp, noneLabel: "Без приложения" })}
+    ${dayFilterSelect({ id: "day-filter-domain", label: "Сайт", values: domainValues, active: rawDomain, noneLabel: "Без сайта" })}
+    ${dayFilterSelect({ id: "day-filter-project", label: "Проект", values: projectValues, active: rawProject, noneLabel: "Без проекта" })}
+  </div>
+  <div class="day-filter-foot">
+    <span class="muted-xs">Показано интервалов: ${intervals.length} · ${escapeHtml(formatDuration(filteredSeconds))}</span>
+    ${filtersActive ? `<button type="button" class="link-btn" data-action="clear-day-filters">Сбросить фильтры</button>` : ""}
+  </div>`;
+
+  const timelineHtml = intervals.length
+    ? `<div class="timeline">${intervals
+        .map((iv, idx) => {
+          const srcMeta = SOURCE_META[iv.source];
+          const color = srcMeta ? srcMeta.color : iv.productive ? "var(--accent)" : "#64748b";
+          const project = String(iv.project ?? "").trim();
+          const domain = String(iv.domain ?? "").trim();
+          const app = String(iv.app ?? "").trim();
+          const title = project
+            ? projectDisplayName(project)
+            : domain || app || (srcMeta ? srcMeta.label : "Активность");
+          const subParts = [];
+          if (app) subParts.push(app);
+          if (domain && domain !== app) subParts.push(domain);
+          const sub = `${iv.start_hm || "—"}–${iv.end_hm || "—"} · ${subParts.join(" · ") || "активность"}`;
+          return `<div class="timeline-item" data-interval-index="${idx}">
+        <div class="timeline-icon" style="color:${color};background:color-mix(in srgb, ${color} 14%, transparent)">${sourceIconSvg(
+            iv.source
+          )}</div>
+        <div class="timeline-body">
+          <div class="timeline-title">${escapeHtml(title)}</div>
+          <div class="timeline-sub">${escapeHtml(sub)}</div>
+        </div>
+        <div class="timeline-right">
+          <div class="timeline-dur">${escapeHtml(formatDuration(iv.duration_seconds))}</div>
+          <span class="${iv.productive ? "prod-tag" : "prod-tag prod-tag-off"}">${
+            iv.productive ? "Продуктивно" : "Не продуктивно"
+          }</span>
+        </div>
+      </div>`;
+        })
+        .join("")}</div>`
+    : renderEmptyState({
+        title: filtersActive ? "Ничего не найдено" : "Нет интервалов за день",
+        text: filtersActive
+          ? "По выбранным фильтрам интервалов нет. Измените или сбросьте фильтры."
+          : "За этот день DevTracker не зафиксировал активности.",
+      });
+
+  const breakdownHtml = `<div class="breakdown-grid">
+    <section class="card">
+      <div class="card-head"><h2 class="card-title">Приложения</h2><span class="card-meta">${(d.by_app || []).length}</span></div>
+      ${breakdownRows(d.by_app, "app", { total, noneLabel: "Без приложения" })}
+    </section>
+    <section class="card">
+      <div class="card-head"><h2 class="card-title">Сайты</h2><span class="card-meta">${(d.by_domain || []).length}</span></div>
+      ${breakdownRows(d.by_domain, "domain", { total, mono: true, noneLabel: "Без сайта" })}
+    </section>
+    <section class="card">
+      <div class="card-head"><h2 class="card-title">Проекты</h2><span class="card-meta">${(d.by_project || []).length}</span></div>
+      ${breakdownRows(d.by_project, "project", { total, noneLabel: "Без проекта" })}
+    </section>
+  </div>`;
+
+  const emptyBanner =
+    total <= 0
+      ? `<section class="card">${renderEmptyState({
+          title: "Данных за этот день нет",
+          text: "DevTracker не зафиксировал активности в выбранный день.",
+        })}</section>`
+      : "";
+
+  return `<div class="view-anim space-y" data-screen="day-detail" data-date="${escapeAttr(d.date || "")}">
+    <section class="card hero-card">
+      <div class="hero-top">
+        <span class="eyebrow">День</span>
+        <span class="date-pill">${escapeHtml(formatDateWithWeekday(d.date))}</span>
+      </div>
+      <div class="hero-value">${escapeHtml(formatHours(total))}</div>
+      <div class="hero-subline">
+        Продуктивно: <strong>${escapeHtml(formatHours(productive))}</strong><span class="sep">·</span>Остальное:
+        <strong>${escapeHtml(formatHours(other))}</strong>
+      </div>
+      <div class="kpi-grid compact-kpis">
+        <div class="mini-stat"><div class="muted-label">Всего часов</div><div class="mini-val">${escapeHtml(formatHours(total))}</div></div>
+        <div class="mini-stat"><div class="muted-label">Продуктивно</div><div class="mini-val accent-text">${escapeHtml(formatHours(productive))}</div></div>
+        <div class="mini-stat"><div class="muted-label">Остальное</div><div class="mini-val">${escapeHtml(formatHours(other))}</div></div>
+        <div class="mini-stat"><div class="muted-label">Доля продуктивного</div><div class="mini-val">${formatPercent(share, 0)}</div></div>
+      </div>
+      <div class="hint-line">Часовой пояс: ${escapeHtml(d.timezone || "Europe/Berlin")}</div>
+    </section>
+    ${emptyBanner}
+    <section class="card">
+      <div class="card-head"><h2 class="card-title">Фильтры</h2>${
+        filtersActive ? `<span class="card-meta">активны</span>` : ""
+      }</div>
+      ${filtersHtml}
+    </section>
+    <section class="card">
+      <div class="card-head"><h2 class="card-title">Хронология</h2><span class="card-meta">${intervals.length}</span></div>
+      ${timelineHtml}
+    </section>
+    ${breakdownHtml}
   </div>`;
 }
 

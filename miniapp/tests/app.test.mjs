@@ -1,6 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { MiniAppController, parseRoute, routeToHash, validateCompareRange, shiftIsoDate } from "../src/app.js";
+import {
+  MiniAppController,
+  ROUTES,
+  parseRoute,
+  routeToHash,
+  navSectionForRoute,
+  validateCompareRange,
+  shiftIsoDate,
+} from "../src/app.js";
 import { ApiError } from "../src/api.js";
 import { createPrefsStore } from "../src/storage.js";
 
@@ -378,4 +386,227 @@ test("Settings prefs persist and auto-refresh timer cleans up on destroy", async
 
   c.destroy();
   assert.equal(c.autoTimer, null, "auto-refresh timer cleared on destroy");
+});
+
+// ---------------------------------------------------------------------------
+// Days (#/days) and day detail (#/day/YYYY-MM-DD)
+// ---------------------------------------------------------------------------
+
+// 2025-05-07 10:00 UTC == 12:00 Europe/Berlin (CEST) -> today 2025-05-07 (Wed),
+// Monday of the current week is 2025-05-05.
+const FIXED_NOW = Date.UTC(2025, 4, 7, 10, 0, 0);
+
+function sampleDayPayload(date, { total = 7200, productive = 3600 } = {}) {
+  return {
+    date,
+    timezone: "Europe/Berlin",
+    total_seconds: total,
+    productive_seconds: productive,
+    other_seconds: Math.max(0, total - productive),
+    by_app: total ? [{ app: "Code", total_seconds: total }] : [],
+    by_domain: [],
+    by_project: total ? [{ project: "DevTracker", total_seconds: total }] : [],
+    intervals: total
+      ? [
+          {
+            start: 0,
+            end: total,
+            start_hm: "09:00",
+            end_hm: "11:00",
+            duration_seconds: total,
+            app: "Code",
+            domain: "",
+            project: "DevTracker",
+            source: "vscode",
+            productive: true,
+          },
+        ]
+      : [],
+  };
+}
+
+test("parseRoute / routeToHash handle #/days and #/day/YYYY-MM-DD with invalid-date fallback", () => {
+  assert.ok(ROUTES.includes("days"));
+  assert.deepEqual(parseRoute("#/days"), { name: "days" });
+  assert.deepEqual(parseRoute("#/day/2025-05-12"), { name: "day", date: "2025-05-12" });
+  assert.deepEqual(parseRoute(routeToHash({ name: "day", date: "2025-05-12" })), { name: "day", date: "2025-05-12" });
+  assert.deepEqual(parseRoute(routeToHash({ name: "days" })), { name: "days" });
+  assert.equal(routeToHash({ name: "day", date: "2025-05-12" }), "#/day/2025-05-12");
+  assert.deepEqual(parseRoute("#/day/not-a-date"), { name: "days" });
+  assert.deepEqual(parseRoute("#/day/2025-02-30"), { name: "days" }, "nonexistent calendar date falls back to week");
+  assert.equal(navSectionForRoute({ name: "day", date: "2025-05-12" }), "days");
+  assert.equal(navSectionForRoute({ name: "days" }), "days");
+});
+
+test("Days route fetches Mon-Sun week via api.day, shares cache with day detail, week prev/next works", async () => {
+  const host = makeHost();
+  const dayCalls = [];
+  const api = baseFakeApi({
+    day: async (date) => {
+      dayCalls.push(date);
+      return sampleDayPayload(date, date === "2025-05-06" ? { total: 0, productive: 0 } : {});
+    },
+  });
+  const c = new MiniAppController({
+    api,
+    host,
+    prefsStore: createPrefsStore(makeMemoryStorage()),
+    nowFn: () => FIXED_NOW,
+  });
+  assert.equal(c.ui.todayIso, "2025-05-07");
+  assert.equal(c.ui.daysWeekStart, "2025-05-05");
+
+  const res = await c.handleRoute("#/days");
+  assert.equal(res.ok, true);
+  assert.deepEqual(dayCalls, [
+    "2025-05-05",
+    "2025-05-06",
+    "2025-05-07",
+    "2025-05-08",
+    "2025-05-09",
+    "2025-05-10",
+    "2025-05-11",
+  ]);
+  assert.ok(host.html.includes('data-screen="days"'));
+  assert.ok(host.html.includes('data-week-start="2025-05-05"'));
+  assert.ok(host.html.includes('data-day-state="no-data"'), "empty day rendered as no-data");
+  assert.ok(host.html.includes("is-today"));
+
+  // Open day detail -> served from the shared per-day cache, no refetch.
+  await c.handleAction("open-day", { date: "2025-05-07" });
+  assert.equal(dayCalls.length, 7, "day detail must reuse cached day:<date> entry");
+  assert.equal(c.route.name, "day");
+  assert.equal(host.hashes[host.hashes.length - 1], "#/day/2025-05-07");
+  assert.ok(host.html.includes('data-screen="day-detail"'));
+  assert.ok(host.backButtonCalls[host.backButtonCalls.length - 1] === true, "back button visible on day detail");
+  assert.equal(host.activeNavs[host.activeNavs.length - 1].sec, "days");
+
+  // Back -> week strip, still no refetch.
+  await c.goBack();
+  assert.equal(c.route.name, "days");
+  assert.equal(dayCalls.length, 7);
+  assert.ok(host.backButtonCalls[host.backButtonCalls.length - 1] === false);
+
+  // Previous week -> 7 new fetches; next week back -> cached, no fetches.
+  await c.handleAction("days-prev");
+  assert.equal(c.ui.daysWeekStart, "2025-04-28");
+  assert.equal(dayCalls.length, 14);
+  assert.ok(host.html.includes('data-week-start="2025-04-28"'));
+
+  await c.handleAction("days-next");
+  assert.equal(c.ui.daysWeekStart, "2025-05-05");
+  assert.equal(dayCalls.length, 14, "returning to current week uses per-day cache");
+  assert.ok(host.html.includes('data-week-start="2025-05-05"'));
+  c.destroy();
+});
+
+test("Days route degrades gracefully: per-day error cells, full error state when every day fails", async () => {
+  const host = makeHost();
+  const api = baseFakeApi({
+    day: async (date) => {
+      if (date === "2025-05-08") throw new ApiError({ status: 0, code: "network_error", kind: "network" });
+      return sampleDayPayload(date);
+    },
+  });
+  const c = new MiniAppController({
+    api,
+    host,
+    prefsStore: createPrefsStore(makeMemoryStorage()),
+    nowFn: () => FIXED_NOW,
+  });
+  const res = await c.handleRoute("#/days");
+  assert.equal(res.ok, true, "one failed day must not blank the whole week");
+  assert.ok(host.html.includes('data-screen="days"'));
+  assert.ok(host.html.includes('data-day-state="error"'));
+  c.destroy();
+
+  const host2 = makeHost();
+  const api2 = baseFakeApi({
+    day: async () => {
+      throw new ApiError({ status: 0, code: "network_error", kind: "network" });
+    },
+  });
+  const c2 = new MiniAppController({
+    api: api2,
+    host: host2,
+    prefsStore: createPrefsStore(makeMemoryStorage()),
+    nowFn: () => FIXED_NOW,
+  });
+  const res2 = await c2.handleRoute("#/days");
+  assert.equal(res2.ok, false);
+  assert.ok(host2.html.includes('data-state="error"'), "all days failed -> error state (connection error)");
+  assert.ok(host2.html.includes('data-action="retry"'));
+  c2.destroy();
+});
+
+test("open-day ignores invalid dates; direct #/day route renders detail with back button", async () => {
+  const host = makeHost();
+  const api = baseFakeApi({ day: async (date) => sampleDayPayload(date) });
+  const c = new MiniAppController({
+    api,
+    host,
+    prefsStore: createPrefsStore(makeMemoryStorage()),
+    nowFn: () => FIXED_NOW,
+  });
+  await c.handleRoute("#/days");
+  await c.handleAction("open-day", { date: "not-a-date" });
+  assert.equal(c.route.name, "days", "invalid date must not navigate");
+
+  await c.handleRoute("#/day/2025-05-09");
+  assert.equal(c.route.name, "day");
+  assert.ok(host.html.includes('data-screen="day-detail"'));
+  assert.ok(host.html.includes('data-date="2025-05-09"'));
+  assert.ok(host.backButtonCalls[host.backButtonCalls.length - 1] === true);
+  c.destroy();
+});
+
+test("Day filters re-render timeline locally without refetch; clear-day-filters resets", async () => {
+  const host = makeHost();
+  let dayCalls = 0;
+  const payload = {
+    date: "2025-05-07",
+    timezone: "Europe/Berlin",
+    total_seconds: 7200,
+    productive_seconds: 5400,
+    other_seconds: 1800,
+    by_app: [],
+    by_domain: [],
+    by_project: [],
+    intervals: [
+      { start: 0, end: 3600, start_hm: "09:00", end_hm: "10:00", duration_seconds: 3600, app: "Code", domain: "", project: "DevTracker", source: "vscode", productive: true },
+      { start: 3600, end: 5400, start_hm: "10:00", end_hm: "10:30", duration_seconds: 1800, app: "Zen Browser", domain: "github.com", project: "", source: "github", productive: true },
+      { start: 5400, end: 7200, start_hm: "10:30", end_hm: "11:00", duration_seconds: 1800, app: "Zen Browser", domain: "youtube.com", project: "", source: null, productive: false },
+    ],
+  };
+  const api = baseFakeApi({
+    day: async () => {
+      dayCalls += 1;
+      return payload;
+    },
+  });
+  const c = new MiniAppController({
+    api,
+    host,
+    prefsStore: createPrefsStore(makeMemoryStorage()),
+    nowFn: () => FIXED_NOW,
+  });
+  await c.handleRoute("#/day/2025-05-07");
+  assert.equal(dayCalls, 1);
+  assert.ok(host.html.includes("Показано интервалов: 3"));
+
+  c.handleChange("day-filter-domain", "github.com");
+  assert.equal(c.ui.dayFilterDomain, "github.com");
+  assert.ok(host.html.includes("Показано интервалов: 1"));
+  assert.equal(dayCalls, 1, "filtering must be local, no refetch");
+
+  c.handleChange("day-filter-domain", "");
+  c.handleChange("day-filter-project", "__none__");
+  assert.ok(host.html.includes("Показано интервалов: 2"), "sentinel keeps only intervals without a project");
+  assert.equal(dayCalls, 1);
+
+  await c.handleAction("clear-day-filters");
+  assert.equal(c.ui.dayFilterProject, "");
+  assert.ok(host.html.includes("Показано интервалов: 3"));
+  assert.equal(dayCalls, 1);
+  c.destroy();
 });

@@ -177,3 +177,81 @@ test("Timeout abort produces timeout kind and retryable error state", async () =
     }
   );
 });
+
+const SAMPLE_DAY = {
+  date: "2025-05-12",
+  timezone: "Europe/Berlin",
+  total_seconds: 7200,
+  productive_seconds: 5400,
+  other_seconds: 1800,
+  by_app: [{ app: "Code", total_seconds: 3600 }],
+  by_domain: [{ domain: "github.com", total_seconds: 1800 }],
+  by_project: [{ project: "DevTracker", total_seconds: 3600 }],
+  intervals: [
+    {
+      start: 0,
+      end: 3600,
+      start_hm: "09:00",
+      end_hm: "10:00",
+      duration_seconds: 3600,
+      app: "Code",
+      domain: "",
+      project: "DevTracker",
+      source: "vscode",
+      productive: true,
+    },
+  ],
+};
+
+test("day(date) requests GET /api/miniapp/day?date= with tma auth and returns contract payload unchanged", async () => {
+  const calls = [];
+  const api = createApiClient({
+    fetchImpl: async (url, opts) => {
+      calls.push({ url, opts });
+      return makeResponse(200, SAMPLE_DAY);
+    },
+    getInitData: () => INIT,
+  });
+  const data = await api.day("2025-05-12");
+  assert.deepEqual(data, SAMPLE_DAY);
+  assert.equal(calls.length, 1);
+  const parsed = new URL(calls[0].url, "http://localhost");
+  assert.equal(parsed.pathname, "/api/miniapp/day");
+  assert.equal(parsed.searchParams.get("date"), "2025-05-12");
+  assert.equal(calls[0].opts.method, "GET");
+  assert.equal(calls[0].opts.headers.Authorization, `tma ${INIT}`);
+  assert.ok(!calls[0].url.includes("user_id="), "day() must not send user_id");
+  assert.ok(!calls[0].url.includes(encodeURIComponent(INIT)), "initData must not leak into URL");
+});
+
+test("day() without initData short-circuits without network calls", async () => {
+  let fetchCount = 0;
+  const api = createApiClient({
+    fetchImpl: async () => {
+      fetchCount += 1;
+      return makeResponse(200, SAMPLE_DAY);
+    },
+    getInitData: () => "",
+  });
+  await assert.rejects(() => api.day("2025-05-12"), (err) => {
+    assert.ok(err instanceof ApiError);
+    assert.equal(err.kind, "auth");
+    assert.equal(err.code, "missing_init_data_on_client");
+    return true;
+  });
+  assert.equal(fetchCount, 0);
+});
+
+test("day() maps invalid_date server error to a safe retryable error state", async () => {
+  const api = createApiClient({
+    fetchImpl: async () => makeResponse(400, { detail: "invalid_date" }),
+    getInitData: () => INIT,
+  });
+  await assert.rejects(() => api.day("2025-13-40"), (err) => {
+    assert.ok(err instanceof ApiError);
+    assert.equal(err.code, "invalid_date");
+    const html = renderErrorState(err);
+    assert.ok(html.includes('data-action="retry"'));
+    return true;
+  });
+});
