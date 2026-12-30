@@ -254,7 +254,9 @@ def test_week_is_last_7_days_not_older(http_mock, monkeypatch):
     ivs = [iv_on(d_2, 3600), iv_on(d_5, 3600), iv_on(d_10, 72000)]
     monkeypatch.setattr(engine_mod, "get_engine", lambda: FakeEngine(ivs))
     bot = TelegramBot(token=FAKE_TOKEN, chat_id="1")
-    bot._handle_update(command_update(1, "/week"))
+    # Inject the fixed clock: /week must be evaluated as of `now` above, not
+    # as of the real calendar day the test suite happens to run on.
+    bot._handle_update(command_update(1, "/week"), now=now)
     text = tg_calls(http_mock, "sendMessage")[0]["json"]["text"]
     expected_start = (today - timedelta(days=6)).isoformat()
     assert f"Период: {expected_start} — {today.isoformat()}" in text

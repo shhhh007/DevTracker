@@ -774,52 +774,82 @@ def test_build_day_shows_all_apps_and_sites_productive_unchanged():
     ivs = _day_intervals()
     day = _ms.build_day(ivs, date_str="2026-01-15", rules=_DAY_RULES)
 
+    # Unified contract (merged Session 1 format): exact top-level keys.
+    assert set(day.keys()) == {
+        "date", "timezone", "total_seconds", "productive_seconds", "other_seconds",
+        "by_app", "by_domain", "by_project", "intervals",
+    }
     assert day["date"] == "2026-01-15"
     assert day["timezone"] == "Europe/Berlin"
-    # Tracked = everything (incl. YouTube/ChatGPT/Notepad/lookalike) that day.
-    assert day["tracked_seconds"] == 3600.0 + 7 * 1800.0
+    # Total = everything (incl. YouTube/ChatGPT/Notepad/lookalike) that day.
+    assert day["total_seconds"] == 3600.0 + 7 * 1800.0
     # Productive = ONLY stepik + github + VS Code + PowerShell (unchanged rules).
     assert day["productive_seconds"] == 3600.0 + 3 * 1800.0
-    assert day["by_source"] == {"stepik": 1800.0, "github": 1800.0, "vscode": 3600.0, "powershell": 1800.0}
-    assert day["other_seconds"] == day["tracked_seconds"] - day["productive_seconds"]
-    assert day["sessions"] == 8 and day["has_data"] is True
+    assert day["other_seconds"] == day["total_seconds"] - day["productive_seconds"]
 
-    # All apps and sites are listed, with per-row productive seconds.
-    apps = {(a["app"], a["domain"]): a for a in day["apps"]}
-    assert apps[("Zen Browser", "www.youtube.com")]["total_seconds"] == 1800.0
-    assert apps[("Zen Browser", "www.youtube.com")]["productive"] is False
-    assert apps[("Zen Browser", "chatgpt.com")]["productive_seconds"] == 0.0
-    assert apps[("Code", "")]["productive_seconds"] == 3600.0
-    assert apps[("Windows PowerShell", "")]["productive"] is True
-    assert ("Notepad", "") in apps
-    assert ("Zen Browser", "notgithub.com") in apps
-
-    domains = {d["domain"]: d for d in day["domains"]}
-    assert domains["github.com"] == {
-        "domain": "github.com", "total_seconds": 1800.0, "total_hm": "30 мин",
-        "productive_seconds": 1800.0, "productive": True, "project": "DevTracker", "sessions": 1,
+    # by_app aggregates every app (browser aggregated across its domains;
+    # the legacy URL interval is displayed by its bare hostname).
+    assert all(set(r.keys()) == {"app", "total_seconds"} for r in day["by_app"])
+    by_app = {r["app"]: r["total_seconds"] for r in day["by_app"]}
+    assert by_app == {
+        "Code": 3600.0,
+        "Zen Browser": 4 * 1800.0,  # github + youtube + chatgpt + notgithub
+        "profile.stepik.org": 1800.0,
+        "Windows PowerShell": 1800.0,
+        "Notepad": 1800.0,
     }
-    assert domains["profile.stepik.org"]["project"] == "Python на Stepik"
-    assert domains["profile.stepik.org"]["productive"] is True
-    # Mapping a non-productive domain labels it but never makes it productive.
-    assert domains["www.youtube.com"]["project"] == "Видео"
-    assert domains["www.youtube.com"]["productive"] is False
-    assert domains["notgithub.com"]["project"] == ""  # lookalike: no rule match
+    assert sum(by_app.values()) == day["total_seconds"]
 
-    # Productive project totals use resolved names and sum to productive time.
-    projects = {p["name"]: p["total_seconds"] for p in day["projects"]}
-    assert projects == {"MyIDE": 3600.0, "DevTracker": 1800.0, "Python на Stepik": 1800.0, NO_PROJECT_LABEL: 1800.0}
-    assert sum(projects.values()) == day["productive_seconds"]
+    # by_domain lists every site by bare hostname.
+    assert all(set(r.keys()) == {"domain", "total_seconds"} for r in day["by_domain"])
+    by_domain = {r["domain"]: r["total_seconds"] for r in day["by_domain"]}
+    assert by_domain == {
+        "github.com": 1800.0,
+        "profile.stepik.org": 1800.0,
+        "www.youtube.com": 1800.0,
+        "chatgpt.com": 1800.0,
+        "notgithub.com": 1800.0,
+    }
 
-    # Events chronological, rule-resolved, and free of full URLs/secrets.
-    events = day["events"]
-    assert [e["start_hm"] for e in events] == ["09:00", "10:00", "10:30", "11:00", "11:30", "12:00", "12:30", "13:00"]
-    by_domain = {e["domain"]: e for e in events}
-    assert by_domain["github.com"]["project"] == "DevTracker"
-    assert by_domain["www.youtube.com"]["project"] == "Видео"
-    assert by_domain["www.youtube.com"]["productive"] is False
-    assert by_domain["profile.stepik.org"]["app"] == "profile.stepik.org"
-    assert by_domain["notgithub.com"]["project"] == ""
+    # by_project covers the whole day with domain-rule-resolved labels:
+    # explicit VS Code project, mapped github/stepik/youtube, and
+    # «Без проекта» for the rest (chatgpt + PowerShell + Notepad + lookalike).
+    # Mapping YouTube labels it but never makes it productive (see intervals).
+    assert all(set(r.keys()) == {"project", "total_seconds"} for r in day["by_project"])
+    by_project = {r["project"]: r["total_seconds"] for r in day["by_project"]}
+    assert by_project == {
+        "MyIDE": 3600.0,
+        "DevTracker": 1800.0,
+        "Python на Stepik": 1800.0,
+        "Видео": 1800.0,
+        NO_PROJECT_LABEL: 4 * 1800.0,
+    }
+    assert sum(by_project.values()) == day["total_seconds"]
+
+    # Intervals: exact unified item shape, chronological, rule-resolved,
+    # free of full URLs/secrets; next-day interval excluded.
+    intervals = day["intervals"]
+    assert len(intervals) == 8
+    for item in intervals:
+        assert set(item.keys()) == {
+            "start", "end", "start_hm", "end_hm", "duration_seconds",
+            "app", "domain", "project", "source", "productive",
+        }
+        assert item["source"] in ("vscode", "powershell", "stepik", "github", None)
+        assert item["duration_seconds"] == item["end"] - item["start"] > 0
+    assert [e["start_hm"] for e in intervals] == ["09:00", "10:00", "10:30", "11:00", "11:30", "12:00", "12:30", "13:00"]
+    assert sum(e["duration_seconds"] for e in intervals) == day["total_seconds"]
+    assert sum(e["duration_seconds"] for e in intervals if e["productive"]) == day["productive_seconds"]
+
+    by_dom = {e["domain"]: e for e in intervals if e["domain"]}
+    assert by_dom["github.com"]["project"] == "DevTracker"
+    assert by_dom["github.com"]["source"] == "github" and by_dom["github.com"]["productive"] is True
+    assert by_dom["www.youtube.com"]["project"] == "Видео"
+    assert by_dom["www.youtube.com"]["productive"] is False
+    assert by_dom["www.youtube.com"]["source"] is None
+    assert by_dom["profile.stepik.org"]["app"] == "profile.stepik.org"
+    assert by_dom["profile.stepik.org"]["project"] == "Python на Stepik"
+    assert by_dom["notgithub.com"]["project"] == ""  # lookalike: no rule match
     blob = _json.dumps(day, ensure_ascii=False)
     assert "TOPSECRET" not in blob and "token=" not in blob and "/course" not in blob
 
@@ -829,16 +859,23 @@ def test_build_day_shows_all_apps_and_sites_productive_unchanged():
 
 def test_build_day_empty_invalid_and_default_today():
     empty = _ms.build_day([], date_str="2026-01-15", rules=[])
-    assert empty["tracked_seconds"] == 0.0 and empty["apps"] == [] and empty["events"] == []
-    assert empty["has_data"] is False
+    assert set(empty.keys()) == {
+        "date", "timezone", "total_seconds", "productive_seconds", "other_seconds",
+        "by_app", "by_domain", "by_project", "intervals",
+    }
+    assert empty["total_seconds"] == 0.0
+    assert empty["productive_seconds"] == 0.0 and empty["other_seconds"] == 0.0
+    assert empty["by_app"] == [] and empty["by_domain"] == [] and empty["by_project"] == []
+    assert empty["intervals"] == []
     with pytest.raises(ValueError, match="invalid_date"):
         _ms.build_day([], date_str="15.01.2026", rules=[])
     with pytest.raises(ValueError, match="invalid_date"):
         _ms.build_day([], date_str="2026-02-30", rules=[])
-    # No date -> today in Europe/Berlin; `day=` alias is accepted too.
+    # No date -> today in Europe/Berlin; `day=`/`date=` aliases accepted too.
     now = _datetime(2026, 1, 15, 18, 0, tzinfo=_BERLIN)
     assert _ms.build_day([], now=now, rules=[])["date"] == "2026-01-15"
     assert _ms.build_day([], day="2026-01-15", rules=[])["date"] == "2026-01-15"
+    assert _ms.build_day([], date="2026-01-15", rules=[])["date"] == "2026-01-15"
 
 
 def test_miniapp_projects_home_and_detail_use_domain_rules():
@@ -995,19 +1032,33 @@ def test_api_miniapp_day_http_shows_all_and_applies_rules(api_env):
             r = client.get("/api/miniapp/day", params={"date": today.isoformat()})
             assert r.status_code == 200, r.text
             day = r.json()
+            # Unified contract (merged Session 1 format): exact keys only.
+            assert set(day.keys()) == {
+                "date", "timezone", "total_seconds", "productive_seconds", "other_seconds",
+                "by_app", "by_domain", "by_project", "intervals",
+            }
             assert day["date"] == today.isoformat()
-            assert day["tracked_seconds"] == 280.0  # everything tracked that day
+            assert day["timezone"] == "Europe/Berlin"
+            assert day["total_seconds"] == 280.0  # everything tracked that day
             assert day["productive_seconds"] == 160.0  # GitHub 100 + VS Code 60 only
-            assert day["by_source"] == {"stepik": 0.0, "github": 100.0, "vscode": 60.0, "powershell": 0.0}
+            assert day["other_seconds"] == 120.0
 
-            domains = {d["domain"]: d for d in day["domains"]}
-            assert domains["youtube.com"]["productive"] is False
-            assert domains["chatgpt.com"]["total_seconds"] == 60.0
-            assert domains["github.com"]["project"] == "DevTracker"
-            assert {p["name"]: p["total_seconds"] for p in day["projects"]} == {"DevTracker": 100.0, "IDEProj": 60.0}
-            app_domains = {a["domain"] for a in day["apps"]}
-            assert {"github.com", "youtube.com", "chatgpt.com", ""} <= app_domains
-            assert len(day["events"]) == 4
+            assert {r["domain"]: r["total_seconds"] for r in day["by_domain"]} == {
+                "github.com": 100.0, "youtube.com": 60.0, "chatgpt.com": 60.0,
+            }
+            assert {r["app"]: r["total_seconds"] for r in day["by_app"]} == {
+                "Zen Browser": 220.0, "Code": 60.0,
+            }
+            # Whole-day projects: mapped GitHub + explicit IDE; the rest is
+            # «Без проекта» (YouTube/ChatGPT are tracked but not productive).
+            assert {r["project"]: r["total_seconds"] for r in day["by_project"]} == {
+                "DevTracker": 100.0, "IDEProj": 60.0, NO_PROJECT_LABEL: 120.0,
+            }
+            assert len(day["intervals"]) == 4
+            gh = [iv for iv in day["intervals"] if iv["domain"] == "github.com"][0]
+            assert gh["project"] == "DevTracker" and gh["source"] == "github" and gh["productive"] is True
+            yt = [iv for iv in day["intervals"] if iv["domain"] == "youtube.com"][0]
+            assert yt["productive"] is False and yt["source"] is None
 
             # Bad date -> safe 400 code; `day=` alias works as well.
             bad = client.get("/api/miniapp/day", params={"date": "2026-02-30"})

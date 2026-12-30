@@ -1,4 +1,4 @@
-﻿"""Telegram bot integration (optional, long polling, allow-listed chat only)."""
+"""Telegram bot integration (optional, long polling, allow-listed chat only)."""
 from __future__ import annotations
 
 import logging
@@ -348,7 +348,11 @@ class TelegramBot:
                 return False
         return True
 
-    def _handle_update(self, update: dict) -> None:
+    def _handle_update(self, update: dict, now: datetime | None = None) -> None:
+        # ``now`` is an injectable clock for the date-sensitive reports
+        # (/today, /week): production polling leaves it None (real now),
+        # tests pass a fixed instant so weekly windows are deterministic
+        # regardless of the calendar day the suite happens to run on.
         if not isinstance(update, dict):
             return
         message = update.get("message") or update.get("edited_message")
@@ -381,7 +385,7 @@ class TelegramBot:
         }
         handler = handlers.get(command)
         if handler is not None:
-            reply = handler()
+            reply = handler(now) if command in ("/today", "/week") else handler()
         else:
             reply = "Неизвестная команда. Напиши /help."
 

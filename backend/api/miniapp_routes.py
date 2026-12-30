@@ -100,10 +100,12 @@ def miniapp_home():
 def miniapp_day(date: str | None = None, day: str | None = None):
     """One local day with ALL apps and sites (not only productive ones).
 
+    Unified format: ``{date, timezone, total_seconds, productive_seconds,
+    other_seconds, by_app, by_domain, by_project, intervals}``.
     ``productive_seconds`` keeps the strict rule (stepik.org, github.com,
-    VS Code, PowerShell only); YouTube/ChatGPT/etc. are listed in
-    ``apps``/``domains``/``events`` with ``productive=False``.  Domain ->
-    project rules are applied to labels dynamically (see miniapp_stats).
+    VS Code, PowerShell only); YouTube/ChatGPT/etc. appear in the
+    breakdowns/``intervals`` with ``productive=False``.  Domain -> project
+    rules are applied to labels dynamically (see miniapp_stats.build_day).
     """
     with _handle_errors():
         return ms.build_day(_intervals(), date_str=date or day, live=_live_snapshot())

@@ -12,9 +12,10 @@ Field naming convention:
 Manual domain -> project rules are resolved dynamically at the entry of
 every ``build_*`` function (explicit VS Code/extension project wins, then
 the domain rule, then «Без проекта») on copies of the intervals — stored
-``activity_sessions`` rows are never rewritten.  ``build_day`` additionally
-lists every app and site of the day while keeping the productive rules
-above unchanged.
+``activity_sessions`` rows are never rewritten.  ``build_day`` returns the
+full activity of one local day in a single unified format (``total_seconds``,
+``by_app``/``by_domain``/``by_project``, ``intervals``) while keeping the
+productive rules above unchanged.
 """
 from __future__ import annotations
 
@@ -22,7 +23,7 @@ import re
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from devtracker.activity import Interval, classify_domain_source, normalize_intervals
+from devtracker.activity import Interval, normalize_intervals
 from devtracker.config_store import (
     apply_domain_project_rules,
     interval_effective_domain,
@@ -385,6 +386,20 @@ def build_home(intervals, now: datetime | None = None, live: Interval | None = N
 
 # ---------------------------------------------------------------------------
 # Day / День (full activity — every app and site, not only productive ones)
+#
+# Unified contract (single implementation, also used by
+# GET /api/miniapp/day):
+#   {date, timezone, total_seconds, productive_seconds, other_seconds,
+#    by_app: [{app, total_seconds}],
+#    by_domain: [{domain, total_seconds}],
+#    by_project: [{project, total_seconds}],
+#    intervals: [{start, end, start_hm, end_hm, duration_seconds, app,
+#                 domain, project, source, productive}]}
+# ``total_seconds`` is all tracked time of the local day;
+# ``productive_seconds`` keeps the strict rule (stepik.org, github.com and
+# their real subdomains, VS Code, PowerShell only).  ``by_project`` covers
+# the whole day using domain-rule-resolved project labels («Без проекта»
+# when neither an explicit project nor a rule applies).
 # ---------------------------------------------------------------------------
 
 def build_day(
@@ -396,20 +411,25 @@ def build_day(
     *,
     day=None,
     date_value=None,
+    **kwargs,
 ) -> dict:
-    """Full activity for one local (Europe/Berlin) day.
+    """Full activity for one local (Europe/Berlin) day, unified format.
 
-    Unlike the productive-only views this lists *all* tracked apps and sites
-    (YouTube, ChatGPT, editors, shells, …) in ``apps``/``domains``/``events``,
-    while ``productive_seconds``/``by_source`` keep the strict rule: only
-    stepik.org, github.com (and their real subdomains), VS Code and
-    PowerShell count.  Domain -> project rules are applied dynamically to
-    event/project labels; intervals and SQLite rows are never mutated.
     ``date_str`` may be a ``YYYY-MM-DD`` string, a ``date``/``datetime``, or
-    omitted (today in Berlin); ``day``/``date_value`` are accepted aliases.
+    omitted (today in Berlin); ``day=``/``date_value=``/``date=`` are
+    accepted aliases.  Manual domain -> project rules are applied
+    dynamically on copies (explicit VS Code/extension project > domain
+    rule > «Без проекта»); intervals and SQLite rows are never mutated.
+    Only bare hostnames are exposed — a legacy URL-valued app label is
+    displayed as its hostname, never with path/query.
     """
     if date_str is None:
         date_str = day if day is not None else date_value
+    if date_str is None and "date" in kwargs:
+        date_str = kwargs.pop("date")
+    if kwargs:
+        raise TypeError(f"build_day() got unexpected keyword arguments: {', '.join(sorted(kwargs))}")
+
     tz = BERLIN_TZ
     now_local = _local_now(now, tz)
     if date_str is None:
@@ -424,8 +444,6 @@ def build_day(
     intervals, rules = _resolve_intervals(intervals, rules)
     now_ts = now_local.timestamp()
 
-    live_resolved = None
-    live_end_ts = None
     all_intervals = list(intervals or [])
     if live is not None:
         resolved_live = _with_domain_rules([live], rules)
@@ -433,150 +451,77 @@ def build_day(
             candidate = resolved_live[0]
             live_end_ts = float(now_ts) if now is not None else float(candidate.end)
             if live_end_ts > float(candidate.start):
-                live_resolved = Interval(
-                    start=float(candidate.start),
-                    end=live_end_ts,
-                    kind=candidate.kind,
-                    app=candidate.app,
-                    project=candidate.project,
-                    domain=candidate.domain,
-                    source=candidate.source,
-                    process=getattr(candidate, "process", "") or "",
-                    language=getattr(candidate, "language", "") or "",
-                    workspace=getattr(candidate, "workspace", "") or "",
+                all_intervals.append(
+                    Interval(
+                        start=float(candidate.start),
+                        end=live_end_ts,
+                        kind=candidate.kind,
+                        app=candidate.app,
+                        project=candidate.project,
+                        domain=candidate.domain,
+                        source=candidate.source,
+                        process=getattr(candidate, "process", "") or "",
+                        language=getattr(candidate, "language", "") or "",
+                        workspace=getattr(candidate, "workspace", "") or "",
+                    )
                 )
-                all_intervals.append(live_resolved)
 
     day_ivs = _clip_dates(all_intervals, target, target + timedelta(days=1), tz)
     m = _metrics(day_ivs)
+    total = float(_sum_tracked(day_ivs))
+    productive = float(m["productive_seconds"])
+    other = max(0.0, total - productive)
 
-    # --- all apps (grouped by displayed app + bare hostname) ----------------
-    apps_map: dict[tuple, dict] = {}
-    for iv in day_ivs:
+    by_app_map: dict[str, float] = {}
+    by_domain_map: dict[str, float] = {}
+    by_project_map: dict[str, float] = {}
+    out_intervals = []
+    for iv in sorted(day_ivs, key=lambda x: (float(x.start), float(x.end))):
         domain = interval_effective_domain(iv)
         app_label = _display_app(iv, domain)
-        secs = max(0.0, float(iv.end) - float(iv.start))
-        if secs <= 0:
+        duration = max(0.0, float(iv.end) - float(iv.start))
+        if duration <= 0:
             continue
-        row = apps_map.setdefault(
-            (app_label, domain),
+        by_app_map[app_label] = by_app_map.get(app_label, 0.0) + duration
+        if domain:
+            by_domain_map[domain] = by_domain_map.get(domain, 0.0) + duration
+        by_project_map[_project_label(iv)] = by_project_map.get(_project_label(iv), 0.0) + duration
+
+        src = interval_source(iv)
+        out_intervals.append(
             {
+                "start": float(iv.start),
+                "end": float(iv.end),
+                "start_hm": datetime.fromtimestamp(float(iv.start), tz=tz).strftime("%H:%M"),
+                "end_hm": datetime.fromtimestamp(float(iv.end), tz=tz).strftime("%H:%M"),
+                "duration_seconds": duration,
                 "app": app_label,
                 "domain": domain,
-                "total_seconds": 0.0,
-                "productive_seconds": 0.0,
-                "sessions": 0,
-            },
-        )
-        row["total_seconds"] += secs
-        row["sessions"] += 1
-        if is_productive_interval(iv):
-            row["productive_seconds"] += secs
-    apps = []
-    for row in apps_map.values():
-        apps.append(
-            {
-                "app": row["app"],
-                "domain": row["domain"],
-                "total_seconds": row["total_seconds"],
-                "total_hm": _fmt_hm(row["total_seconds"]),
-                "productive_seconds": row["productive_seconds"],
-                "productive_hm": _fmt_hm(row["productive_seconds"]),
-                "productive": row["productive_seconds"] > 0,
-                "sessions": row["sessions"],
+                "project": (getattr(iv, "project", "") or "").strip(),
+                "source": src if src in SOURCE_LABELS else None,
+                "productive": is_productive_interval(iv),
             }
         )
-    apps.sort(key=lambda r: (-r["total_seconds"], r["app"], r["domain"]))
-
-    # --- all sites (grouped by bare hostname) --------------------------------
-    domains_map: dict[str, dict] = {}
-    for iv in day_ivs:
-        domain = interval_effective_domain(iv)
-        if not domain:
-            continue
-        secs = max(0.0, float(iv.end) - float(iv.start))
-        if secs <= 0:
-            continue
-        row = domains_map.setdefault(
-            domain,
-            {
-                "domain": domain,
-                "total_seconds": 0.0,
-                "productive_seconds": 0.0,
-                "sessions": 0,
-                "_projects": {},
-            },
-        )
-        row["total_seconds"] += secs
-        row["sessions"] += 1
-        if is_productive_interval(iv):
-            row["productive_seconds"] += secs
-        proj = (getattr(iv, "project", "") or "").strip()
-        if proj:
-            row["_projects"][proj] = row["_projects"].get(proj, 0.0) + secs
-    domains = []
-    for row in domains_map.values():
-        proj_map = row.pop("_projects")
-        best_project = ""
-        if proj_map:
-            best_project = sorted(proj_map.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
-        domains.append(
-            {
-                "domain": row["domain"],
-                "total_seconds": row["total_seconds"],
-                "total_hm": _fmt_hm(row["total_seconds"]),
-                "productive_seconds": row["productive_seconds"],
-                "productive": classify_domain_source(row["domain"]) in ("stepik", "github"),
-                "project": best_project,
-                "sessions": row["sessions"],
-            }
-        )
-    domains.sort(key=lambda r: (-r["total_seconds"], r["domain"]))
-
-    # --- events (chronological, domain-rule-resolved projects) ---------------
-    events = []
-    for iv in sorted(day_ivs, key=lambda x: (float(x.start), float(x.end))):
-        is_live = bool(
-            live_resolved is not None
-            and live_end_ts is not None
-            and float(iv.end) > float(live_resolved.start)
-            and float(iv.start) < float(live_end_ts)
-        )
-        # Clipped live segment already ends at live_end_ts (or day end), so
-        # no now_ts override is needed here.
-        events.append(_format_event(iv, tz, live=is_live))
-
-    current_activity = None
-    if live_resolved is not None:
-        for ev in events:
-            if ev["live"]:
-                current_activity = ev
-                break
-
-    proj_totals = productive_project_totals(day_ivs)
-    projects = [
-        {"name": k, "total_seconds": v, "total_hm": _fmt_hm(v)}
-        for k, v in sorted(proj_totals.items(), key=lambda kv: (-kv[1], kv[0]))
-        if v > 0
-    ]
 
     return {
         "date": target.isoformat(),
         "timezone": tz.key,
-        "tracked_seconds": m["tracked_seconds"],
-        "productive_seconds": m["productive_seconds"],
-        "other_seconds": m["other_seconds"],
-        "tracked_hm": m["tracked_hm"],
-        "productive_hm": m["productive_hm"],
-        "other_hm": _fmt_hm(m["other_seconds"]),
-        "by_source": m["by_source"],
-        "apps": apps,
-        "domains": domains,
-        "projects": projects,
-        "events": events,
-        "current_activity": current_activity,
-        "sessions": len(day_ivs),
-        "has_data": m["tracked_seconds"] > 0,
+        "total_seconds": total,
+        "productive_seconds": productive,
+        "other_seconds": other,
+        "by_app": [
+            {"app": k, "total_seconds": v}
+            for k, v in sorted(by_app_map.items(), key=lambda kv: (-kv[1], kv[0]))
+        ],
+        "by_domain": [
+            {"domain": k, "total_seconds": v}
+            for k, v in sorted(by_domain_map.items(), key=lambda kv: (-kv[1], kv[0]))
+        ],
+        "by_project": [
+            {"project": k, "total_seconds": v}
+            for k, v in sorted(by_project_map.items(), key=lambda kv: (-kv[1], kv[0]))
+        ],
+        "intervals": out_intervals,
     }
 
 
