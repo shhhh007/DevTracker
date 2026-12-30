@@ -13,6 +13,14 @@ from api.external_guard import is_external_or_proxied
 from api.miniapp_auth import get_miniapp_context
 from devtracker import miniapp_stats as ms
 from devtracker.config import effective_config
+from devtracker.config_store import (
+    delete_domain_project_rule,
+    load_domain_project_rules,
+    normalize_domain_project_rules,
+    normalize_rule_domain,
+    save_domain_project_rules,
+    upsert_domain_project_rule,
+)
 from devtracker.engine import get_engine
 from devtracker.miniapp_config import is_valid_miniapp_url, normalize_miniapp_url
 from telegram.bot import TelegramBot
@@ -29,6 +37,9 @@ _SAFE_400_DETAILS = {
     "invalid_date",
     "invalid_date_range",
     "project_name_required",
+    "invalid_domain",
+    "invalid_project",
+    "invalid_domain_project_rules",
 }
 
 
@@ -83,6 +94,29 @@ def miniapp_auth_check(ctx: dict = Depends(get_miniapp_context)):
 def miniapp_home():
     with _handle_errors():
         return ms.build_home(_intervals(), live=_live_snapshot())
+
+
+@router.get("/api/miniapp/day")
+def miniapp_day(date: str | None = None, day: str | None = None):
+    """One local day with ALL apps and sites (not only productive ones).
+
+    ``productive_seconds`` keeps the strict rule (stepik.org, github.com,
+    VS Code, PowerShell only); YouTube/ChatGPT/etc. are listed in
+    ``apps``/``domains``/``events`` with ``productive=False``.  Domain ->
+    project rules are applied to labels dynamically (see miniapp_stats).
+    """
+    with _handle_errors():
+        return ms.build_day(_intervals(), date_str=date or day, live=_live_snapshot())
+
+
+@router.get("/api/miniapp/domain-project-rules")
+def miniapp_domain_project_rules():
+    with _handle_errors():
+        try:
+            rules = load_domain_project_rules()
+        except Exception:
+            rules = []
+        return {"rules": rules}
 
 
 @router.get("/api/miniapp/stats")
@@ -202,3 +236,102 @@ async def miniapp_local_setup_menu(request: Request):
     except Exception as exc:
         logger.warning("Mini App menu setup error (%s)", type(exc).__name__)
         return {"ok": False, "error": "menu_setup_failed"}
+
+
+# ---------------------------------------------------------------------------
+# Local-only domain -> project rule management (mirrors /api/domain-project-
+# rules in api/routes.py).  Rules are read by every stats calculation
+# dynamically; managing them never rewrites activity_sessions rows.  Only
+# bare hostnames are stored and error details never echo submitted values.
+# ---------------------------------------------------------------------------
+
+async def _local_rules_payload(request: Request):
+    """Parse a JSON body; returns (payload, error_response)."""
+    try:
+        raw = await request.body()
+        if not raw:
+            return {}, None
+        import json
+
+        return json.loads(raw.decode("utf-8")), None
+    except Exception:
+        return None, JSONResponse(status_code=400, content={"detail": "invalid json"})
+
+
+def _rules_error(exc: Exception):
+    code = str(exc) if str(exc) in _SAFE_400_DETAILS else "invalid_domain_project_rules"
+    return JSONResponse(status_code=400, content={"detail": code})
+
+
+@local_router.get("/api/miniapp-local/domain-project-rules")
+def miniapp_local_list_domain_rules(request: Request):
+    denied = _local_guard(request)
+    if denied is not None:
+        return denied
+    try:
+        rules = load_domain_project_rules()
+    except Exception:
+        rules = []
+    return {"rules": rules}
+
+
+@local_router.post("/api/miniapp-local/domain-project-rules")
+async def miniapp_local_upsert_domain_rule(request: Request):
+    denied = _local_guard(request)
+    if denied is not None:
+        return denied
+    payload, err = await _local_rules_payload(request)
+    if err is not None:
+        return err
+    if isinstance(payload, dict) and "rules" in payload:
+        # Replace-all form, same as PUT.
+        try:
+            normalized = normalize_domain_project_rules(payload.get("rules"), strict=True)
+        except ValueError as exc:
+            return _rules_error(exc)
+        return {"ok": True, "rules": save_domain_project_rules(normalized)}
+    if not isinstance(payload, dict):
+        return JSONResponse(status_code=400, content={"detail": "invalid_domain_project_rules"})
+    domain = payload.get("domain", payload.get("host", ""))
+    project = payload.get("project", payload.get("name", ""))
+    enabled_raw = payload.get("enabled", True)
+    if isinstance(enabled_raw, str):
+        enabled = enabled_raw.strip().lower() not in ("0", "false", "no", "off")
+    else:
+        enabled = bool(enabled_raw)
+    try:
+        rule = upsert_domain_project_rule(domain, project, enabled=enabled)
+    except ValueError as exc:
+        return _rules_error(exc)
+    try:
+        rules = load_domain_project_rules()
+    except Exception:
+        rules = [rule]
+    return {"ok": True, "rule": rule, "rules": rules}
+
+
+@local_router.put("/api/miniapp-local/domain-project-rules")
+async def miniapp_local_replace_domain_rules(request: Request):
+    denied = _local_guard(request)
+    if denied is not None:
+        return denied
+    payload, err = await _local_rules_payload(request)
+    if err is not None:
+        return err
+    raw_rules = payload.get("rules") if isinstance(payload, dict) and "rules" in payload else payload
+    if isinstance(payload, dict) and "rules" not in payload and ("domain" in payload or "host" in payload):
+        raw_rules = [payload]
+    try:
+        normalized = normalize_domain_project_rules(raw_rules, strict=True)
+    except ValueError as exc:
+        return _rules_error(exc)
+    return {"ok": True, "rules": save_domain_project_rules(normalized)}
+
+
+@local_router.delete("/api/miniapp-local/domain-project-rules/{domain}")
+def miniapp_local_delete_domain_rule(domain: str, request: Request):
+    denied = _local_guard(request)
+    if denied is not None:
+        return denied
+    deleted = delete_domain_project_rule(domain)
+    return {"ok": True, "domain": normalize_rule_domain(domain), "deleted": bool(deleted)}

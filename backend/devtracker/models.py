@@ -35,6 +35,26 @@ class Project(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
+class DomainProjectRule(Base):
+    """Manual domain -> project mapping, applied dynamically at stats time.
+
+    Rows here never rewrite ``activity_sessions.project``: an interval keeps
+    its explicit (VS Code/extension) project in SQLite and a rule is only
+    consulted when the stored project is empty.  ``domain`` is always a bare
+    normalized hostname (no scheme, path, query, port or userinfo), e.g.
+    ``github.com``; it matches the exact host and real subdomains only.
+    """
+
+    __tablename__ = "domain_project_rules"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    domain: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    project: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
 class WebsiteCategory(Base):
     __tablename__ = "website_categories"
 

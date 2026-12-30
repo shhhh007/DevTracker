@@ -1,4 +1,4 @@
-﻿"""HTTP API routes for DevTracker."""
+"""HTTP API routes for DevTracker."""
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -9,7 +9,17 @@ from sqlalchemy import select
 from . import auth
 from ai.provider import get_provider
 from devtracker.config import get_config
-from devtracker.config_store import load_overrides, save_overrides
+from devtracker.config_store import (
+    apply_domain_project_rules,
+    delete_domain_project_rule,
+    load_domain_project_rules,
+    load_overrides,
+    normalize_domain_project_rules,
+    normalize_rule_domain,
+    save_domain_project_rules,
+    save_overrides,
+    upsert_domain_project_rule,
+)
 from devtracker.db import session
 from devtracker.engine import get_engine
 from devtracker.miniapp_config import is_valid_miniapp_url, normalize_miniapp_url
@@ -54,6 +64,28 @@ def _require_auth(request):
     return None
 
 
+def _resolved_intervals(ivs=None):
+    """Copies of intervals with manual domain -> project rules applied.
+
+    Explicit VS Code/extension projects keep priority; stored intervals and
+    SQLite rows are never modified, so a rule change re-attributes old and
+    new history on the very next stats request.
+    """
+    if ivs is None:
+        ivs = get_engine().intervals()
+    try:
+        return apply_domain_project_rules(ivs)
+    except Exception:
+        return list(ivs or [])
+
+
+def _rules_response():
+    try:
+        return load_domain_project_rules()
+    except Exception:
+        return []
+
+
 @router.get("/api/health")
 def health():
     return {"status": "ok"}
@@ -89,6 +121,7 @@ def read_config():
         "nvidia_configured": bool(overrides.get("nvidia_api_key", cfg.nvidia_api_key)),
         "miniapp_url": str(overrides.get("miniapp_url", getattr(cfg, "miniapp_url", "")) or ""),
         "miniapp_configured": is_valid_miniapp_url(str(overrides.get("miniapp_url", getattr(cfg, "miniapp_url", "")) or "")),
+        "domain_project_rules": _rules_response(),
     }
 
 
@@ -117,6 +150,20 @@ async def write_config(request: Request):
         data["daily_goal_hours"] = max(0.0, float(data["daily_goal_hours"]))
     if "tracking_enabled" in data:
         data["tracking_enabled"] = bool(data["tracking_enabled"])
+    # Manual domain -> project rules (bare hostnames only; a submitted full
+    # URL is reduced to its hostname and never stored or echoed back).
+    rules_key = None
+    if "domain_project_rules" in payload:
+        rules_key = "domain_project_rules"
+    elif "domain_rules" in payload:
+        rules_key = "domain_rules"
+    if rules_key is not None:
+        try:
+            normalized_rules = normalize_domain_project_rules(payload.get(rules_key), strict=True)
+        except ValueError as exc:
+            code = str(exc) if str(exc) in ("invalid_domain", "invalid_project") else "invalid_domain_project_rules"
+            return JSONResponse(status_code=400, content={"detail": code})
+        data["domain_project_rules"] = normalized_rules
     save_overrides(data)
     return {"ok": True, "saved": list(data.keys())}
 
@@ -141,6 +188,8 @@ def intervals(request: Request):
     err = _require_local(request)
     if err:
         return err
+    # Raw stored intervals (explicit project only).  Domain-project rules are
+    # applied dynamically by the stats endpoints below, never written back.
     return {"intervals": get_engine().intervals()}
 
 
@@ -149,8 +198,7 @@ def stats_summary(request: Request):
     err = _require_local(request)
     if err:
         return err
-    ivs = get_engine().intervals()
-    return productive_summary(ivs)
+    return productive_summary(_resolved_intervals())
 
 
 @router.get("/api/stats/daily")
@@ -158,7 +206,7 @@ def stats_daily(request: Request):
     err = _require_local(request)
     if err:
         return err
-    return {"days": productive_daily_series(get_engine().intervals())}
+    return {"days": productive_daily_series(_resolved_intervals())}
 
 
 @router.get("/api/stats/weekly")
@@ -166,7 +214,7 @@ def stats_weekly(request: Request):
     err = _require_local(request)
     if err:
         return err
-    return {"weeks": productive_weekly_series(get_engine().intervals())}
+    return {"weeks": productive_weekly_series(_resolved_intervals())}
 
 
 @router.get("/api/stats/projects")
@@ -174,7 +222,7 @@ def stats_projects(request: Request):
     err = _require_local(request)
     if err:
         return err
-    totals = productive_project_totals(get_engine().intervals())
+    totals = productive_project_totals(_resolved_intervals())
     rows = [{"name": k, "total_seconds": v} for k, v in sorted(totals.items(), key=lambda kv: -kv[1])]
     return {"projects": rows}
 
@@ -186,9 +234,102 @@ def stats_domains(request: Request, scope: str = "all"):
         return err
     # By default return ALL observed browser domains (with `productive` flag).
     # Productive-only statistics remain available in /api/stats/summary and
-    # explicitly via ?scope=productive.
-    rows = browser_domain_stats(get_engine().intervals(), productive_only=(scope == "productive"))
+    # explicitly via ?scope=productive.  A domain-project rule never changes
+    # a domain's productive flag — only its project attribution in stats.
+    rows = browser_domain_stats(_resolved_intervals(), productive_only=(scope == "productive"))
     return {"domains": rows}
+
+
+# ---------------------------------------------------------------------------
+# Manual domain -> project rules (local only).
+# A rule matches the exact host and real subdomains only (``github.com``
+# matches ``api.github.com`` but not ``notgithub.com`` /
+# ``github.com.evil.com``).  Only bare hostnames are stored: submitted URLs
+# are reduced to their hostname and error responses never echo user input.
+# ---------------------------------------------------------------------------
+
+@router.get("/api/domain-project-rules")
+@router.get("/api/domain_project_rules")
+@router.get("/api/project-domains")
+def list_domain_project_rules(request: Request):
+    err = _require_local(request)
+    if err:
+        return err
+    return {"rules": _rules_response()}
+
+
+def _extract_rules_list(payload):
+    """Accept {"rules": [...]}, a bare list/mapping, or a single rule dict."""
+    if isinstance(payload, dict) and "rules" in payload:
+        return payload.get("rules")
+    if isinstance(payload, dict) and ("domain" in payload or "host" in payload):
+        return [payload]
+    return payload
+
+
+def _save_rules_replace(payload):
+    try:
+        normalized = normalize_domain_project_rules(_extract_rules_list(payload), strict=True)
+    except ValueError as exc:
+        code = str(exc) if str(exc) in ("invalid_domain", "invalid_project") else "invalid_domain_project_rules"
+        return JSONResponse(status_code=400, content={"detail": code})
+    saved = save_domain_project_rules(normalized)
+    return {"ok": True, "rules": saved}
+
+
+@router.post("/api/domain-project-rules")
+@router.post("/api/domain_project_rules")
+@router.post("/api/project-domains")
+async def upsert_domain_project_rule_endpoint(request: Request):
+    err = _require_local(request)
+    if err:
+        return err
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"detail": "invalid json"})
+    if isinstance(payload, dict) and "rules" in payload:
+        return _save_rules_replace(payload)
+    if not isinstance(payload, dict):
+        return JSONResponse(status_code=400, content={"detail": "invalid_domain_project_rules"})
+    domain = payload.get("domain", payload.get("host", ""))
+    project = payload.get("project", payload.get("name", ""))
+    enabled_raw = payload.get("enabled", True)
+    if isinstance(enabled_raw, str):
+        enabled = enabled_raw.strip().lower() not in ("0", "false", "no", "off")
+    else:
+        enabled = bool(enabled_raw)
+    try:
+        rule = upsert_domain_project_rule(domain, project, enabled=enabled)
+    except ValueError as exc:
+        code = str(exc) if str(exc) in ("invalid_domain", "invalid_project") else "invalid_domain_project_rules"
+        return JSONResponse(status_code=400, content={"detail": code})
+    return {"ok": True, "rule": rule, "rules": _rules_response()}
+
+
+@router.put("/api/domain-project-rules")
+@router.put("/api/domain_project_rules")
+@router.put("/api/project-domains")
+async def replace_domain_project_rules(request: Request):
+    err = _require_local(request)
+    if err:
+        return err
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"detail": "invalid json"})
+    return _save_rules_replace(payload)
+
+
+@router.delete("/api/domain-project-rules/{domain}")
+@router.delete("/api/domain_project_rules/{domain}")
+@router.delete("/api/project-domains/{domain}")
+def delete_domain_project_rule_route(domain: str, request: Request):
+    err = _require_local(request)
+    if err:
+        return err
+    deleted = delete_domain_project_rule(domain)
+    return {"ok": True, "domain": normalize_rule_domain(domain), "deleted": bool(deleted)}
 
 
 @router.get("/api/websites")
@@ -250,7 +391,7 @@ def report_today(request: Request):
     err = _require_local(request)
     if err:
         return err
-    ivs = get_engine().intervals()
+    ivs = _resolved_intervals()
     now = datetime.now(ZoneInfo("Europe/Berlin"))
     today = today_summary(ivs, now=now)
     today_date = now.date()
@@ -267,7 +408,7 @@ def report_week(request: Request):
     err = _require_local(request)
     if err:
         return err
-    ivs = get_engine().intervals()
+    ivs = _resolved_intervals()
     week = week_summary(ivs)
     prev = previous_week_summary(ivs)
     return {"week": week, "previous_week": prev, "text": format_weekly_report(week, prev_week=prev)}
@@ -295,7 +436,7 @@ async def ai_analyze(request: Request):
         payload = {}
     if not isinstance(payload, dict):
         payload = {}
-    ivs = get_engine().intervals()
+    ivs = _resolved_intervals()
     stats = {
         "summary": productive_summary(ivs),
         "today": today_summary(ivs),

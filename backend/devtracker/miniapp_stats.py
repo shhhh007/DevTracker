@@ -8,6 +8,13 @@ Field naming convention:
 - ``tracked_seconds``: all tracked non-overlapping activity time;
 - ``productive_seconds``: productive time only (4 sources);
 - ``by_source``: {"stepik", "github", "vscode", "powershell"}.
+
+Manual domain -> project rules are resolved dynamically at the entry of
+every ``build_*`` function (explicit VS Code/extension project wins, then
+the domain rule, then «Без проекта») on copies of the intervals — stored
+``activity_sessions`` rows are never rewritten.  ``build_day`` additionally
+lists every app and site of the day while keeping the productive rules
+above unchanged.
 """
 from __future__ import annotations
 
@@ -15,7 +22,13 @@ import re
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from devtracker.activity import Interval, normalize_intervals
+from devtracker.activity import Interval, classify_domain_source, normalize_intervals
+from devtracker.config_store import (
+    apply_domain_project_rules,
+    interval_effective_domain,
+    load_domain_project_rules,
+    normalize_domain_project_rules,
+)
 from devtracker.reporting import (
     _fmt_hm,
     format_daily_report,
@@ -186,6 +199,45 @@ def _metrics(ivs) -> dict:
     }
 
 
+def _resolve_intervals(intervals, rules=None):
+    """Apply domain -> project rules on copies of ``intervals``.
+
+    ``rules=None`` loads the persisted manual rules (fail-safe to ``[]``);
+    an explicit ``rules`` value (including ``[]``) is used as-is.  Returns
+    ``(resolved_intervals, normalized_rules)`` so nested builders can reuse
+    the same rules without re-reading the DB.  Inputs and SQLite rows are
+    never mutated: an explicit VS Code/extension project stays authoritative,
+    an empty project falls back to the domain rule, otherwise it stays empty
+    (rendered as «Без проекта» by ``_project_label``).
+    """
+    if rules is None:
+        try:
+            rules = load_domain_project_rules()
+        except Exception:
+            rules = []
+    normalized = normalize_domain_project_rules(rules)
+    try:
+        resolved = apply_domain_project_rules(intervals or [], normalized)
+    except Exception:
+        return list(intervals or []), normalized
+    return resolved, normalized
+
+
+def _with_domain_rules(intervals, rules=None) -> list:
+    return _resolve_intervals(intervals, rules)[0]
+
+
+def _display_app(iv, domain: str = "") -> str:
+    """App label safe to show: a legacy URL app becomes its bare hostname.
+
+    Full URLs (path/query — possibly containing secrets) are never exposed.
+    """
+    app = str(getattr(iv, "app", "") or "")
+    if app.startswith(("http://", "https://")):
+        return domain or interval_effective_domain(iv) or "Браузер"
+    return app
+
+
 def _project_label(iv) -> str:
     return (getattr(iv, "project", "") or "").strip() or NO_PROJECT_LABEL
 
@@ -199,7 +251,11 @@ def _format_event(iv, tz: ZoneInfo = BERLIN_TZ, live: bool = False, now_ts: floa
     start_local = datetime.fromtimestamp(start, tz=tz)
     end_local = datetime.fromtimestamp(end, tz=tz)
     src = interval_source(iv)
+    # ``project`` is already domain-rule-resolved by the build_* entry points;
+    # ``domain``/``app`` are reduced to a bare hostname for display so legacy
+    # URL-valued app labels never leak a path or query string.
     proj = (getattr(iv, "project", "") or "").strip()
+    domain = interval_effective_domain(iv)
     return {
         "start": start,
         "end": end,
@@ -208,8 +264,8 @@ def _format_event(iv, tz: ZoneInfo = BERLIN_TZ, live: bool = False, now_ts: floa
         "end_hm": end_local.strftime("%H:%M"),
         "duration_seconds": duration,
         "duration_hm": _fmt_hm(duration),
-        "app": str(getattr(iv, "app", "") or ""),
-        "domain": str(getattr(iv, "domain", "") or ""),
+        "app": _display_app(iv, domain),
+        "domain": domain,
         "project": proj,
         "source": src if src in SOURCE_LABELS else None,
         "productive": is_productive_interval(iv),
@@ -234,7 +290,11 @@ def _period_start_date(period: str, intervals, today: date, tz: ZoneInfo = BERLI
 # Home / Главная
 # ---------------------------------------------------------------------------
 
-def build_home(intervals, now: datetime | None = None, live: Interval | None = None) -> dict:
+def build_home(intervals, now: datetime | None = None, live: Interval | None = None, rules=None) -> dict:
+    intervals, rules = _resolve_intervals(intervals, rules)
+    if live is not None:
+        _live = _with_domain_rules([live], rules)
+        live = _live[0] if _live else live
     tz = BERLIN_TZ
     now_local = _local_now(now, tz)
     today = now_local.date()
@@ -324,6 +384,207 @@ def build_home(intervals, now: datetime | None = None, live: Interval | None = N
 
 
 # ---------------------------------------------------------------------------
+# Day / День (full activity — every app and site, not only productive ones)
+# ---------------------------------------------------------------------------
+
+def build_day(
+    intervals,
+    date_str=None,
+    now: datetime | None = None,
+    live: Interval | None = None,
+    rules=None,
+    *,
+    day=None,
+    date_value=None,
+) -> dict:
+    """Full activity for one local (Europe/Berlin) day.
+
+    Unlike the productive-only views this lists *all* tracked apps and sites
+    (YouTube, ChatGPT, editors, shells, …) in ``apps``/``domains``/``events``,
+    while ``productive_seconds``/``by_source`` keep the strict rule: only
+    stepik.org, github.com (and their real subdomains), VS Code and
+    PowerShell count.  Domain -> project rules are applied dynamically to
+    event/project labels; intervals and SQLite rows are never mutated.
+    ``date_str`` may be a ``YYYY-MM-DD`` string, a ``date``/``datetime``, or
+    omitted (today in Berlin); ``day``/``date_value`` are accepted aliases.
+    """
+    if date_str is None:
+        date_str = day if day is not None else date_value
+    tz = BERLIN_TZ
+    now_local = _local_now(now, tz)
+    if date_str is None:
+        target = now_local.date()
+    elif isinstance(date_str, datetime):
+        target = _local_now(date_str, tz).date()
+    elif isinstance(date_str, date):
+        target = date_str
+    else:
+        target = parse_iso_date(str(date_str))
+
+    intervals, rules = _resolve_intervals(intervals, rules)
+    now_ts = now_local.timestamp()
+
+    live_resolved = None
+    live_end_ts = None
+    all_intervals = list(intervals or [])
+    if live is not None:
+        resolved_live = _with_domain_rules([live], rules)
+        if resolved_live:
+            candidate = resolved_live[0]
+            live_end_ts = float(now_ts) if now is not None else float(candidate.end)
+            if live_end_ts > float(candidate.start):
+                live_resolved = Interval(
+                    start=float(candidate.start),
+                    end=live_end_ts,
+                    kind=candidate.kind,
+                    app=candidate.app,
+                    project=candidate.project,
+                    domain=candidate.domain,
+                    source=candidate.source,
+                    process=getattr(candidate, "process", "") or "",
+                    language=getattr(candidate, "language", "") or "",
+                    workspace=getattr(candidate, "workspace", "") or "",
+                )
+                all_intervals.append(live_resolved)
+
+    day_ivs = _clip_dates(all_intervals, target, target + timedelta(days=1), tz)
+    m = _metrics(day_ivs)
+
+    # --- all apps (grouped by displayed app + bare hostname) ----------------
+    apps_map: dict[tuple, dict] = {}
+    for iv in day_ivs:
+        domain = interval_effective_domain(iv)
+        app_label = _display_app(iv, domain)
+        secs = max(0.0, float(iv.end) - float(iv.start))
+        if secs <= 0:
+            continue
+        row = apps_map.setdefault(
+            (app_label, domain),
+            {
+                "app": app_label,
+                "domain": domain,
+                "total_seconds": 0.0,
+                "productive_seconds": 0.0,
+                "sessions": 0,
+            },
+        )
+        row["total_seconds"] += secs
+        row["sessions"] += 1
+        if is_productive_interval(iv):
+            row["productive_seconds"] += secs
+    apps = []
+    for row in apps_map.values():
+        apps.append(
+            {
+                "app": row["app"],
+                "domain": row["domain"],
+                "total_seconds": row["total_seconds"],
+                "total_hm": _fmt_hm(row["total_seconds"]),
+                "productive_seconds": row["productive_seconds"],
+                "productive_hm": _fmt_hm(row["productive_seconds"]),
+                "productive": row["productive_seconds"] > 0,
+                "sessions": row["sessions"],
+            }
+        )
+    apps.sort(key=lambda r: (-r["total_seconds"], r["app"], r["domain"]))
+
+    # --- all sites (grouped by bare hostname) --------------------------------
+    domains_map: dict[str, dict] = {}
+    for iv in day_ivs:
+        domain = interval_effective_domain(iv)
+        if not domain:
+            continue
+        secs = max(0.0, float(iv.end) - float(iv.start))
+        if secs <= 0:
+            continue
+        row = domains_map.setdefault(
+            domain,
+            {
+                "domain": domain,
+                "total_seconds": 0.0,
+                "productive_seconds": 0.0,
+                "sessions": 0,
+                "_projects": {},
+            },
+        )
+        row["total_seconds"] += secs
+        row["sessions"] += 1
+        if is_productive_interval(iv):
+            row["productive_seconds"] += secs
+        proj = (getattr(iv, "project", "") or "").strip()
+        if proj:
+            row["_projects"][proj] = row["_projects"].get(proj, 0.0) + secs
+    domains = []
+    for row in domains_map.values():
+        proj_map = row.pop("_projects")
+        best_project = ""
+        if proj_map:
+            best_project = sorted(proj_map.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+        domains.append(
+            {
+                "domain": row["domain"],
+                "total_seconds": row["total_seconds"],
+                "total_hm": _fmt_hm(row["total_seconds"]),
+                "productive_seconds": row["productive_seconds"],
+                "productive": classify_domain_source(row["domain"]) in ("stepik", "github"),
+                "project": best_project,
+                "sessions": row["sessions"],
+            }
+        )
+    domains.sort(key=lambda r: (-r["total_seconds"], r["domain"]))
+
+    # --- events (chronological, domain-rule-resolved projects) ---------------
+    events = []
+    for iv in sorted(day_ivs, key=lambda x: (float(x.start), float(x.end))):
+        is_live = bool(
+            live_resolved is not None
+            and live_end_ts is not None
+            and float(iv.end) > float(live_resolved.start)
+            and float(iv.start) < float(live_end_ts)
+        )
+        # Clipped live segment already ends at live_end_ts (or day end), so
+        # no now_ts override is needed here.
+        events.append(_format_event(iv, tz, live=is_live))
+
+    current_activity = None
+    if live_resolved is not None:
+        for ev in events:
+            if ev["live"]:
+                current_activity = ev
+                break
+
+    proj_totals = productive_project_totals(day_ivs)
+    projects = [
+        {"name": k, "total_seconds": v, "total_hm": _fmt_hm(v)}
+        for k, v in sorted(proj_totals.items(), key=lambda kv: (-kv[1], kv[0]))
+        if v > 0
+    ]
+
+    return {
+        "date": target.isoformat(),
+        "timezone": tz.key,
+        "tracked_seconds": m["tracked_seconds"],
+        "productive_seconds": m["productive_seconds"],
+        "other_seconds": m["other_seconds"],
+        "tracked_hm": m["tracked_hm"],
+        "productive_hm": m["productive_hm"],
+        "other_hm": _fmt_hm(m["other_seconds"]),
+        "by_source": m["by_source"],
+        "apps": apps,
+        "domains": domains,
+        "projects": projects,
+        "events": events,
+        "current_activity": current_activity,
+        "sessions": len(day_ivs),
+        "has_data": m["tracked_seconds"] > 0,
+    }
+
+
+# Alias for callers that naturally look for a "daily detail" builder.
+build_day_detail = build_day
+
+
+# ---------------------------------------------------------------------------
 # Statistics / Статистика
 # ---------------------------------------------------------------------------
 
@@ -332,12 +593,14 @@ def build_stats(
     period: str = "7d",
     group: str = "day",
     now: datetime | None = None,
+    rules=None,
 ) -> dict:
     if period not in VALID_PERIODS:
         raise ValueError("invalid_period")
     if group not in ("day", "week"):
         raise ValueError("invalid_group")
 
+    intervals, _rules = _resolve_intervals(intervals, rules)
     tz = BERLIN_TZ
     now_local = _local_now(now, tz)
     today = now_local.date()
@@ -450,7 +713,8 @@ def _distribution(by_source: dict, total: float) -> list:
 # Projects / Проекты
 # ---------------------------------------------------------------------------
 
-def build_projects(intervals, now: datetime | None = None) -> dict:
+def build_projects(intervals, now: datetime | None = None, rules=None) -> dict:
+    intervals, _rules = _resolve_intervals(intervals, rules)
     tz = BERLIN_TZ
     now_local = _local_now(now, tz)
     today = now_local.date()
@@ -500,11 +764,12 @@ def build_projects(intervals, now: datetime | None = None) -> dict:
     }
 
 
-def build_project_detail(intervals, name: str, now: datetime | None = None) -> dict:
+def build_project_detail(intervals, name: str, now: datetime | None = None, rules=None) -> dict:
     label = (name or "").strip()[:255]
     if not label:
         raise ValueError("project_name_required")
 
+    intervals, _rules = _resolve_intervals(intervals, rules)
     tz = BERLIN_TZ
     now_local = _local_now(now, tz)
     today = now_local.date()
@@ -582,10 +847,11 @@ def build_project_detail(intervals, name: str, now: datetime | None = None) -> d
 # Productivity / Продуктивность
 # ---------------------------------------------------------------------------
 
-def build_productivity(intervals, period: str = "7d", now: datetime | None = None) -> dict:
+def build_productivity(intervals, period: str = "7d", now: datetime | None = None, rules=None) -> dict:
     if period not in VALID_PERIODS:
         raise ValueError("invalid_period")
 
+    intervals, _rules = _resolve_intervals(intervals, rules)
     tz = BERLIN_TZ
     now_local = _local_now(now, tz)
     today = now_local.date()
@@ -697,10 +963,11 @@ def _top_projects_rows(proj_map: dict, limit: int = 10) -> list:
     return rows
 
 
-def build_period_comparison(intervals, start1: date, end1: date, start2: date, end2: date) -> dict:
+def build_period_comparison(intervals, start1: date, end1: date, start2: date, end2: date, rules=None) -> dict:
     """Compare two inclusive local date ranges (start..end)."""
     if end1 < start1 or end2 < start2:
         raise ValueError("invalid_date_range")
+    intervals, _rules = _resolve_intervals(intervals, rules)
     tz = BERLIN_TZ
 
     def _one(s_d: date, e_d: date) -> dict:
@@ -746,7 +1013,8 @@ def build_period_comparison(intervals, start1: date, end1: date, start2: date, e
     }
 
 
-def _build_daily_report_block(intervals, d: date) -> dict:
+def _build_daily_report_block(intervals, d: date, rules=None) -> dict:
+    intervals, _rules = _resolve_intervals(intervals, rules)
     tz = BERLIN_TZ
     noon = datetime(d.year, d.month, d.day, 12, 0, tzinfo=tz)
     day_sum = today_summary(intervals, now=noon, tz_name=tz)
@@ -783,7 +1051,8 @@ def _build_daily_report_block(intervals, d: date) -> dict:
     }
 
 
-def _build_weekly_report_block(intervals, week_end: date) -> dict:
+def _build_weekly_report_block(intervals, week_end: date, rules=None) -> dict:
+    intervals, _rules = _resolve_intervals(intervals, rules)
     tz = BERLIN_TZ
     noon = datetime(week_end.year, week_end.month, week_end.day, 12, 0, tzinfo=tz)
     week = week_summary(intervals, now=noon, tz_name=tz)
@@ -841,7 +1110,9 @@ def build_reports(
     date_str: str | None = None,
     week_end_str: str | None = None,
     now: datetime | None = None,
+    rules=None,
 ) -> dict:
+    intervals, rules = _resolve_intervals(intervals, rules)
     tz = BERLIN_TZ
     now_local = _local_now(now, tz)
     today = now_local.date()
@@ -849,12 +1120,12 @@ def build_reports(
     d = parse_iso_date(date_str) if date_str else today
     we = parse_iso_date(week_end_str) if week_end_str else today
 
-    daily = _build_daily_report_block(intervals, d)
-    weekly = _build_weekly_report_block(intervals, we)
+    daily = _build_daily_report_block(intervals, d, rules=rules)
+    weekly = _build_weekly_report_block(intervals, we, rules=rules)
 
     # Preset comparisons (always anchored to real today).
     c_today = build_period_comparison(
-        intervals, today, today, today - timedelta(days=1), today - timedelta(days=1)
+        intervals, today, today, today - timedelta(days=1), today - timedelta(days=1), rules=rules
     )
     c_today["title"] = "Сегодня и вчера"
     c_week = build_period_comparison(
@@ -863,6 +1134,7 @@ def build_reports(
         today,
         today - timedelta(days=13),
         today - timedelta(days=7),
+        rules=rules,
     )
     c_week["title"] = "Эти 7 дней и предыдущие 7 дней"
     c_30 = build_period_comparison(
@@ -871,6 +1143,7 @@ def build_reports(
         today,
         today - timedelta(days=59),
         today - timedelta(days=30),
+        rules=rules,
     )
     c_30["title"] = "Эти 30 дней и предыдущие 30 дней"
 
@@ -932,8 +1205,14 @@ def build_settings_info(request, ctx: dict, now: datetime | None = None) -> dict
     miniapp_url = str(getattr(cfg, "miniapp_url", "") or "")
     token_cfg = bool(getattr(cfg, "telegram_bot_token", "") and getattr(cfg, "telegram_chat_id", ""))
     now_local = _local_now(now, BERLIN_TZ)
+    try:
+        domain_rules = load_domain_project_rules()
+    except Exception:
+        domain_rules = []
 
     return {
+        "domain_project_rules": domain_rules,
+        "domain_project_rules_count": len(domain_rules),
         "user": format_user_profile(ctx.get("user")),
         "telegram": {
             "bot_configured": token_cfg,

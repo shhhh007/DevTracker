@@ -556,3 +556,473 @@ def test_dashboard_browser_and_projects_js():
     res = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=30)
     assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
     assert "ALL DASHBOARD JS CHECKS PASSED" in res.stdout
+
+
+# ---------------------------------------------------------------------------
+# Session 2: manual domain -> project rules (dynamic, no SQLite rewrite)
+#             + GET /api/miniapp/day (full activity of the day)
+# ---------------------------------------------------------------------------
+
+import json as _json
+from datetime import datetime as _datetime
+from datetime import timedelta as _timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+
+from devtracker import miniapp_stats as _ms
+from devtracker.config_store import (
+    apply_domain_project_rules as _apply_rules,
+    delete_domain_project_rule as _delete_rule,
+    interval_project_label as _interval_project_label,
+    load_domain_project_rules as _load_rules,
+    normalize_domain_project_rules as _normalize_rules,
+    normalize_rule_domain as _normalize_rule_domain,
+    project_for_domain as _project_for_domain,
+    resolve_project as _resolve_project,
+    save_domain_project_rules as _save_rules,
+    upsert_domain_project_rule as _upsert_rule,
+)
+from devtracker.models import DomainProjectRule as _DomainProjectRule
+
+_BERLIN = _ZoneInfo("Europe/Berlin")
+_EXAMPLE_RULES = [
+    {"domain": "github.com", "project": "DevTracker"},
+    {"domain": "stepik.org", "project": "Python на Stepik"},
+]
+
+
+def _berlin_ts(year, month, day, hour, minute=0):
+    return _datetime(year, month, day, hour, minute, tzinfo=_BERLIN).timestamp()
+
+
+def test_rule_domain_normalization_strips_url_parts_and_rejects_junk():
+    assert _normalize_rule_domain("github.com") == "github.com"
+    assert _normalize_rule_domain("*.github.com") == "github.com"
+    assert _normalize_rule_domain("*.GitHub.COM.") == "github.com"
+    assert _normalize_rule_domain("  STEPik.ORG. ") == "stepik.org"
+    assert _normalize_rule_domain("github.com:443") == "github.com"
+    # A pasted full URL is reduced to the bare hostname — path/query (which
+    # may contain secrets) must never survive normalization.
+    cleaned = _normalize_rule_domain("https://GitHub.com/some/repo?token=TOPSECRET")
+    assert cleaned == "github.com"
+    assert "TOPSECRET" not in cleaned and "/" not in cleaned and "?" not in cleaned
+    # Junk is invalid (empty after normalization).
+    for bad in ("", "   ", "not a domain", "git_hub.com", "github..com", "-github.com", "github.com-", None, 123):
+        assert _normalize_rule_domain(bad) == "", bad
+
+    # Mapping form and strict validation used by the HTTP API.
+    assert _normalize_rules({"*.GitHub.com": "DevTracker"}) == [
+        {"domain": "github.com", "project": "DevTracker", "enabled": True}
+    ]
+    with pytest.raises(ValueError, match="invalid_domain"):
+        _normalize_rules([{"domain": "bad domain", "project": "X"}], strict=True)
+    with pytest.raises(ValueError, match="invalid_project"):
+        _normalize_rules([{"domain": "github.com", "project": "  "}], strict=True)
+    # Non-strict normalization (internal callers) simply drops bad entries.
+    assert _normalize_rules([{"domain": "bad domain", "project": "X"}, {"domain": "github.com", "project": "DevTracker"}]) == [
+        {"domain": "github.com", "project": "DevTracker", "enabled": True}
+    ]
+
+
+def test_domain_rule_matching_exact_subdomain_not_lookalike():
+    cases = {
+        "github.com": "DevTracker",
+        "api.github.com": "DevTracker",
+        "a.b.github.com": "DevTracker",
+        "profile.stepik.org": "Python на Stepik",
+        "stepik.org": "Python на Stepik",
+        "API.GITHUB.COM.": "DevTracker",
+        "github.com:443": "DevTracker",
+        # Lookalikes must NOT match: different registrable domains.
+        "notgithub.com": "",
+        "evilgithub.com": "",
+        "github.com.evil.com": "",
+        "github.com.evil.org": "",
+        "notstepik.org": "",
+        "stepik.org.evil.com": "",
+        "youtube.com": "",
+        "": "",
+    }
+    for domain, expected in cases.items():
+        assert _project_for_domain(domain, _EXAMPLE_RULES) == expected, domain
+
+    # Most specific (longest) rule wins for deep subdomains.
+    rules = _EXAMPLE_RULES + [{"domain": "api.github.com", "project": "GitHub API"}]
+    assert _project_for_domain("api.github.com", rules) == "GitHub API"
+    assert _project_for_domain("www.github.com", rules) == "DevTracker"
+
+    # Mapping form works too, and disabled rules never apply.
+    assert _project_for_domain("github.com", {"github.com": "DevTracker"}) == "DevTracker"
+    disabled = [{"domain": "github.com", "project": "DevTracker", "enabled": False}]
+    assert _project_for_domain("github.com", disabled) == ""
+
+
+def test_resolve_priority_explicit_project_beats_domain_rule():
+    assert _resolve_project("ExplicitProj", "github.com", _EXAMPLE_RULES) == "ExplicitProj"
+    assert _resolve_project("", "github.com", _EXAMPLE_RULES) == "DevTracker"
+    assert _resolve_project("  ", "profile.stepik.org", _EXAMPLE_RULES) == "Python на Stepik"
+    assert _resolve_project("", "youtube.com", _EXAMPLE_RULES) == ""
+    assert _resolve_project("", "notgithub.com", _EXAMPLE_RULES) == ""
+
+    gh = Interval(0, 10, "browser", app="Zen Browser", domain="github.com", source="github")
+    yt = Interval(10, 20, "browser", app="Zen Browser", domain="youtube.com")
+    assert _interval_project_label(gh, _EXAMPLE_RULES) == "DevTracker"
+    assert _interval_project_label(yt, _EXAMPLE_RULES) == NO_PROJECT_LABEL
+
+
+def test_apply_rules_copies_without_mutating_and_uses_hostname_only():
+    ivs = [
+        Interval(0, 100, "browser", app="Zen Browser", domain="github.com", project="", source="github"),
+        Interval(100, 160, "browser", app="Zen Browser", domain="api.github.com", project="ExplicitWeb", source="github"),
+        Interval(160, 220, "browser", app="https://profile.stepik.org/lesson?token=TOPSECRET", domain="", project="", source="stepik"),
+        Interval(220, 280, "browser", app="Zen Browser", domain="notgithub.com", project="", source=None),
+    ]
+    out = _apply_rules(ivs, _EXAMPLE_RULES)
+    assert [iv.project for iv in out] == ["DevTracker", "ExplicitWeb", "Python на Stepik", ""]
+    # Hostname extracted from the legacy URL app; originals untouched.
+    assert out[2].domain == "profile.stepik.org"
+    assert [iv.project for iv in ivs] == ["", "ExplicitWeb", "", ""]
+    assert ivs[2].domain == ""
+    assert all(copy is not original for copy, original in zip(out, ivs))
+
+
+def test_domain_rules_persist_in_db_survive_restart_and_upsert(db_env):
+    db.init_db()
+    _save_rules(_EXAMPLE_RULES)
+    loaded = _load_rules()
+    assert loaded == [
+        {"domain": "github.com", "project": "DevTracker", "enabled": True},
+        {"domain": "stepik.org", "project": "Python на Stepik", "enabled": True},
+    ]
+
+    # Upsert by normalized domain updates in place (no duplicates).
+    rule = _upsert_rule("*.GitHub.com.", "DevTracker Renamed")
+    assert rule == {"domain": "github.com", "project": "DevTracker Renamed", "enabled": True}
+    with db.session() as s:
+        assert s.scalar(select(_DomainProjectRule)).domain == "github.com"
+        assert len(s.scalars(select(_DomainProjectRule)).all()) == 2
+
+    # Survives a simulated process restart (fresh engine, same file DB).
+    db.reset_engine()
+    assert {r["domain"]: r["project"] for r in _load_rules()} == {
+        "github.com": "DevTracker Renamed",
+        "stepik.org": "Python на Stepik",
+    }
+
+    assert _delete_rule("STEPik.org") is True
+    assert _delete_rule("stepik.org") is False
+    assert [r["domain"] for r in _load_rules()] == ["github.com"]
+
+    with pytest.raises(ValueError, match="invalid_domain"):
+        _upsert_rule("bad domain", "X")
+    with pytest.raises(ValueError, match="invalid_project"):
+        _upsert_rule("github.com", "  ")
+
+
+def test_stats_apply_rules_dynamically_without_rewriting_sqlite(db_env):
+    db.init_db()
+    # "Old" history captured before any rule existed: projects are "" in SQLite.
+    assert db.save_interval_to_db(Interval(1_600_000_000, 1_600_000_100, "browser", app="Zen Browser", domain="github.com", project="", source="github"))
+    assert db.save_interval_to_db(Interval(1_600_000_100, 1_600_000_160, "browser", app="Zen Browser", domain="profile.stepik.org", project="", source="stepik"))
+    assert db.save_interval_to_db(Interval(1_600_000_160, 1_600_000_220, "vscode", app="Code", project="ExplicitProj", source="vscode"))
+    assert db.save_interval_to_db(Interval(1_600_000_220, 1_600_000_280, "browser", app="Zen Browser", domain="youtube.com", project="", source=None))
+    _save_rules(_EXAMPLE_RULES)
+
+    # Raw load stays faithful to SQLite...
+    raw = db.load_intervals_from_db()
+    assert [iv.project for iv in raw] == ["", "", "ExplicitProj", ""]
+    # ...while stats-time application attributes github/stepik to projects.
+    resolved = _apply_rules(raw)  # rules=None -> loaded from DB
+    totals = productive_project_totals(resolved)
+    assert totals == {"DevTracker": 100.0, "Python на Stepik": 60.0, "ExplicitProj": 60.0}
+    assert sum(totals.values()) == productive_summary(resolved)["total_seconds"] == 220.0
+
+    # Optional mapped load also never writes back.
+    mapped = db.load_intervals_from_db(apply_domain_rules=True)
+    assert [iv.project for iv in mapped] == ["DevTracker", "Python на Stepik", "ExplicitProj", ""]
+
+    # Changing a rule immediately re-attributes the same stored history.
+    _upsert_rule("github.com", "Renamed")
+    remapped = _apply_rules(db.load_intervals_from_db())
+    assert productive_project_totals(remapped)["Renamed"] == 100.0
+    assert "DevTracker" not in productive_project_totals(remapped)
+
+    # SQLite rows were never rewritten by any of the above.
+    with db.session() as s:
+        rows = s.scalars(select(ActivitySession).order_by(ActivitySession.started_at)).all()
+        assert [r.project or "" for r in rows] == ["", "", "ExplicitProj", ""]
+
+
+def _day_intervals():
+    return [
+        Interval(_berlin_ts(2026, 1, 15, 9), _berlin_ts(2026, 1, 15, 10), "vscode", app="Code", project="MyIDE", source="vscode"),
+        Interval(_berlin_ts(2026, 1, 15, 10), _berlin_ts(2026, 1, 15, 10, 30), "browser", app="Zen Browser", domain="github.com", project="", source="github"),
+        Interval(_berlin_ts(2026, 1, 15, 10, 30), _berlin_ts(2026, 1, 15, 11), "browser", app="https://profile.stepik.org/course?token=TOPSECRET", domain="", project="", source="stepik"),
+        Interval(_berlin_ts(2026, 1, 15, 11), _berlin_ts(2026, 1, 15, 11, 30), "browser", app="Zen Browser", domain="www.youtube.com", project="", source=None),
+        Interval(_berlin_ts(2026, 1, 15, 11, 30), _berlin_ts(2026, 1, 15, 12), "browser", app="Zen Browser", domain="chatgpt.com", project="", source=None),
+        Interval(_berlin_ts(2026, 1, 15, 12), _berlin_ts(2026, 1, 15, 12, 30), "powershell", app="Windows PowerShell", project="", source="powershell"),
+        Interval(_berlin_ts(2026, 1, 15, 12, 30), _berlin_ts(2026, 1, 15, 13), "other", app="Notepad", project="", source=None),
+        Interval(_berlin_ts(2026, 1, 15, 13), _berlin_ts(2026, 1, 15, 13, 30), "browser", app="Zen Browser", domain="notgithub.com", project="", source=None),
+        # Next local day — must be excluded from the 2026-01-15 view.
+        Interval(_berlin_ts(2026, 1, 16, 9), _berlin_ts(2026, 1, 16, 10), "vscode", app="Code", project="MyIDE", source="vscode"),
+    ]
+
+
+_DAY_RULES = _EXAMPLE_RULES + [{"domain": "youtube.com", "project": "Видео"}]
+
+
+def test_build_day_shows_all_apps_and_sites_productive_unchanged():
+    ivs = _day_intervals()
+    day = _ms.build_day(ivs, date_str="2026-01-15", rules=_DAY_RULES)
+
+    assert day["date"] == "2026-01-15"
+    assert day["timezone"] == "Europe/Berlin"
+    # Tracked = everything (incl. YouTube/ChatGPT/Notepad/lookalike) that day.
+    assert day["tracked_seconds"] == 3600.0 + 7 * 1800.0
+    # Productive = ONLY stepik + github + VS Code + PowerShell (unchanged rules).
+    assert day["productive_seconds"] == 3600.0 + 3 * 1800.0
+    assert day["by_source"] == {"stepik": 1800.0, "github": 1800.0, "vscode": 3600.0, "powershell": 1800.0}
+    assert day["other_seconds"] == day["tracked_seconds"] - day["productive_seconds"]
+    assert day["sessions"] == 8 and day["has_data"] is True
+
+    # All apps and sites are listed, with per-row productive seconds.
+    apps = {(a["app"], a["domain"]): a for a in day["apps"]}
+    assert apps[("Zen Browser", "www.youtube.com")]["total_seconds"] == 1800.0
+    assert apps[("Zen Browser", "www.youtube.com")]["productive"] is False
+    assert apps[("Zen Browser", "chatgpt.com")]["productive_seconds"] == 0.0
+    assert apps[("Code", "")]["productive_seconds"] == 3600.0
+    assert apps[("Windows PowerShell", "")]["productive"] is True
+    assert ("Notepad", "") in apps
+    assert ("Zen Browser", "notgithub.com") in apps
+
+    domains = {d["domain"]: d for d in day["domains"]}
+    assert domains["github.com"] == {
+        "domain": "github.com", "total_seconds": 1800.0, "total_hm": "30 мин",
+        "productive_seconds": 1800.0, "productive": True, "project": "DevTracker", "sessions": 1,
+    }
+    assert domains["profile.stepik.org"]["project"] == "Python на Stepik"
+    assert domains["profile.stepik.org"]["productive"] is True
+    # Mapping a non-productive domain labels it but never makes it productive.
+    assert domains["www.youtube.com"]["project"] == "Видео"
+    assert domains["www.youtube.com"]["productive"] is False
+    assert domains["notgithub.com"]["project"] == ""  # lookalike: no rule match
+
+    # Productive project totals use resolved names and sum to productive time.
+    projects = {p["name"]: p["total_seconds"] for p in day["projects"]}
+    assert projects == {"MyIDE": 3600.0, "DevTracker": 1800.0, "Python на Stepik": 1800.0, NO_PROJECT_LABEL: 1800.0}
+    assert sum(projects.values()) == day["productive_seconds"]
+
+    # Events chronological, rule-resolved, and free of full URLs/secrets.
+    events = day["events"]
+    assert [e["start_hm"] for e in events] == ["09:00", "10:00", "10:30", "11:00", "11:30", "12:00", "12:30", "13:00"]
+    by_domain = {e["domain"]: e for e in events}
+    assert by_domain["github.com"]["project"] == "DevTracker"
+    assert by_domain["www.youtube.com"]["project"] == "Видео"
+    assert by_domain["www.youtube.com"]["productive"] is False
+    assert by_domain["profile.stepik.org"]["app"] == "profile.stepik.org"
+    assert by_domain["notgithub.com"]["project"] == ""
+    blob = _json.dumps(day, ensure_ascii=False)
+    assert "TOPSECRET" not in blob and "token=" not in blob and "/course" not in blob
+
+    # Inputs were not mutated.
+    assert ivs[1].project == "" and ivs[2].project == "" and ivs[2].domain == ""
+
+
+def test_build_day_empty_invalid_and_default_today():
+    empty = _ms.build_day([], date_str="2026-01-15", rules=[])
+    assert empty["tracked_seconds"] == 0.0 and empty["apps"] == [] and empty["events"] == []
+    assert empty["has_data"] is False
+    with pytest.raises(ValueError, match="invalid_date"):
+        _ms.build_day([], date_str="15.01.2026", rules=[])
+    with pytest.raises(ValueError, match="invalid_date"):
+        _ms.build_day([], date_str="2026-02-30", rules=[])
+    # No date -> today in Europe/Berlin; `day=` alias is accepted too.
+    now = _datetime(2026, 1, 15, 18, 0, tzinfo=_BERLIN)
+    assert _ms.build_day([], now=now, rules=[])["date"] == "2026-01-15"
+    assert _ms.build_day([], day="2026-01-15", rules=[])["date"] == "2026-01-15"
+
+
+def test_miniapp_projects_home_and_detail_use_domain_rules():
+    ivs = _day_intervals()
+    now = _datetime(2026, 1, 15, 14, 0, tzinfo=_BERLIN)
+
+    projects = _ms.build_projects(ivs, now=now, rules=_DAY_RULES)
+    names = {p["name"]: p["total_seconds"] for p in projects["projects"]}
+    assert names["DevTracker"] == 1800.0
+    assert names["Python на Stepik"] == 1800.0
+    assert names[NO_PROJECT_LABEL] == 1800.0  # PowerShell without a project
+    assert "Видео" not in names  # YouTube is not productive even when mapped
+
+    detail = _ms.build_project_detail(ivs, "Python на Stepik", now=now, rules=_DAY_RULES)
+    assert detail["found"] is True and detail["total_seconds"] == 1800.0
+    # Non-productive mapped domains do not turn into productive projects.
+    video = _ms.build_project_detail(ivs, "Видео", now=now, rules=_DAY_RULES)
+    assert video["found"] is False and video["total_seconds"] == 0.0
+
+    # Productive totals are identical with/without rules — only attribution moves.
+    with_rules = _ms.build_home(ivs, now=now, rules=_DAY_RULES)
+    without = _ms.build_home(ivs, now=now, rules=[])
+    assert with_rules["productive_seconds"] == without["productive_seconds"] == 9000.0
+    assert with_rules["tracked_seconds"] == without["tracked_seconds"]
+    assert {p["name"] for p in with_rules["top_projects"]} == {"MyIDE", "DevTracker", "Python на Stepik", NO_PROJECT_LABEL}
+    assert {p["name"] for p in without["top_projects"]} == {"MyIDE", NO_PROJECT_LABEL}
+
+
+def test_api_domain_rules_crud_and_dynamic_stats(api_env):
+    with TestClient(app_main()) as client:
+        base = time.time() - 3600.0
+
+        def post(payload):
+            r = client.post("/api/event", json=payload, headers={"X-API-Key": "devtracker-local-token"})
+            assert r.status_code == 200 and r.json()["ok"] is True
+
+        post({"ts": base + 0, "type": "focus", "app": "Zen Browser", "domain": "github.com"})
+        post({"ts": base + 100, "type": "focus", "app": "Zen Browser", "domain": "profile.stepik.org"})
+        post({"ts": base + 160, "type": "focus", "app": "Code", "process": "Code.exe", "project": "IDEProj", "workspace": "C:\\work\\IDEProj"})
+        post({"ts": base + 220, "type": "focus", "app": "Zen Browser", "domain": "youtube.com"})
+        post({"ts": base + 280, "type": "focus", "app": "powershell.exe", "process": "powershell.exe"})
+        post({"ts": base + 340, "type": "focus", "app": "Zen Browser", "domain": "github.com", "project": "ExplicitWeb"})
+        post({"ts": base + 400, "type": "stop"})
+
+        def proj_map():
+            rows = client.get("/api/stats/projects").json()["projects"]
+            return {p["name"]: p["total_seconds"] for p in rows}
+
+        # No rules yet: everything without an explicit project is «Без проекта».
+        # Productive: github 100 + stepik 60 + VS Code 60 + PowerShell 60 + ExplicitWeb 60.
+        assert proj_map() == {NO_PROJECT_LABEL: 220.0, "IDEProj": 60.0, "ExplicitWeb": 60.0}
+
+        # Create rules (wildcard/case-insensitive domain, subdomain matches).
+        r = client.post("/api/domain-project-rules", json={"domain": "*.GitHub.COM", "project": "DevTracker"})
+        assert r.status_code == 200 and r.json()["rule"]["domain"] == "github.com"
+        r = client.post("/api/domain-project-rules", json={"domain": "stepik.org", "project": "Python на Stepik"})
+        assert r.status_code == 200
+        rules = client.get("/api/domain-project-rules").json()["rules"]
+        assert [x["domain"] for x in rules] == ["github.com", "stepik.org"]
+
+        # Explicit VS Code AND explicit browser projects beat the github rule.
+        assert proj_map() == {
+            "DevTracker": 100.0, "Python на Stepik": 60.0, "IDEProj": 60.0,
+            "ExplicitWeb": 60.0, NO_PROJECT_LABEL: 60.0,
+        }
+        summary = client.get("/api/stats/summary").json()
+        assert summary["total_seconds"] == 340.0
+        assert summary["projects"]["DevTracker"] == 100.0
+        # Domain totals group by hostname (both github intervals: 100 + 60).
+        assert summary["domains"] == {"github.com": 160.0, "profile.stepik.org": 60.0}
+
+        # Domain listing keeps its exact row shape; productive flags unchanged.
+        all_domains = {d["domain"]: d for d in client.get("/api/stats/domains").json()["domains"]}
+        assert all_domains["youtube.com"] == {"domain": "youtube.com", "total_seconds": 60.0, "productive": False}
+        assert all_domains["profile.stepik.org"]["productive"] is True
+        prod_only = client.get("/api/stats/domains?scope=productive").json()["domains"]
+        assert {d["domain"] for d in prod_only} == {"github.com", "profile.stepik.org"}
+
+        # SQLite rows still hold only explicit projects (no rewrite happened).
+        with db.session() as s:
+            gh_rows = s.scalars(
+                select(ActivitySession).where(ActivitySession.domain == "github.com").order_by(ActivitySession.started_at)
+            ).all()
+            assert [row.project or "" for row in gh_rows] == ["", "ExplicitWeb"]
+
+        # Replace-all + delete are effective immediately, without a restart.
+        r = client.put("/api/domain-project-rules", json={"rules": [{"domain": "github.com", "project": "Renamed"}]})
+        assert r.status_code == 200
+        assert proj_map() == {"Renamed": 100.0, "IDEProj": 60.0, "ExplicitWeb": 60.0, NO_PROJECT_LABEL: 120.0}
+        r = client.delete("/api/domain-project-rules/github.com")
+        assert r.json()["deleted"] is True
+        assert proj_map() == {"IDEProj": 60.0, "ExplicitWeb": 60.0, NO_PROJECT_LABEL: 220.0}
+
+        # Full URLs are reduced to hostnames; secrets are never echoed/stored.
+        r = client.post(
+            "/api/domain-project-rules",
+            json={"domain": "https://github.com/x?token=TOPSECRET", "project": "DevTracker"},
+        )
+        assert r.status_code == 200 and r.json()["rule"]["domain"] == "github.com"
+        assert "TOPSECRET" not in r.text and "/x" not in r.text
+        assert "TOPSECRET" not in client.get("/api/domain-project-rules").text
+        assert proj_map()["DevTracker"] == 100.0
+
+        # Invalid rules are rejected wholesale with a generic code.
+        r = client.post("/api/domain-project-rules", json={"domain": "bad domain", "project": "X"})
+        assert r.status_code == 400 and r.json()["detail"] == "invalid_domain"
+        r = client.post("/api/domain-project-rules", json={"domain": "https://github.com/x?token=TOPSECRET", "project": ""})
+        assert r.status_code == 400 and r.json()["detail"] == "invalid_project"
+        assert "TOPSECRET" not in r.text
+        assert [x["domain"] for x in client.get("/api/domain-project-rules").json()["rules"]] == ["github.com"]
+
+        # The same rules can be managed through POST/GET /api/config.
+        r = client.post("/api/config", json={"domain_project_rules": [{"domain": "stepik.org", "project": "Python на Stepik"}]})
+        assert r.status_code == 200
+        cfg = client.get("/api/config").json()
+        assert cfg["domain_project_rules"] == [
+            {"domain": "stepik.org", "project": "Python на Stepik", "enabled": True}
+        ]
+        assert proj_map() == {
+            "Python на Stepik": 60.0, "IDEProj": 60.0, "ExplicitWeb": 60.0, NO_PROJECT_LABEL: 160.0,
+        }
+
+
+def test_api_miniapp_day_http_shows_all_and_applies_rules(api_env):
+    from api.miniapp_auth import get_miniapp_context
+
+    app = app_main()
+    today = _datetime.now(_BERLIN).date()
+    start = _datetime(today.year, today.month, today.day, 10, 0, tzinfo=_BERLIN).timestamp()
+
+    with TestClient(app) as client:
+        # Unauthenticated Mini App requests are never served.
+        unauth = client.get("/api/miniapp/day", params={"date": today.isoformat()})
+        assert unauth.status_code in (401, 403, 503)
+
+        def fake_ctx():
+            return {"user_id": 1, "user": {"id": 1, "first_name": "T"}, "auth_date": 0, "params": {}}
+
+        app.dependency_overrides[get_miniapp_context] = fake_ctx
+        try:
+            def post(payload):
+                r = client.post("/api/event", json=payload, headers={"X-API-Key": "devtracker-local-token"})
+                assert r.status_code == 200
+
+            post({"ts": start + 0, "type": "focus", "app": "Zen Browser", "domain": "github.com"})
+            post({"ts": start + 100, "type": "focus", "app": "Zen Browser", "domain": "youtube.com"})
+            post({"ts": start + 160, "type": "focus", "app": "Code", "process": "Code.exe", "project": "IDEProj", "workspace": "C:\\work\\IDEProj"})
+            post({"ts": start + 220, "type": "focus", "app": "Zen Browser", "domain": "chatgpt.com"})
+            post({"ts": start + 280, "type": "stop"})
+
+            r = client.post("/api/domain-project-rules", json={"domain": "github.com", "project": "DevTracker"})
+            assert r.status_code == 200
+
+            r = client.get("/api/miniapp/day", params={"date": today.isoformat()})
+            assert r.status_code == 200, r.text
+            day = r.json()
+            assert day["date"] == today.isoformat()
+            assert day["tracked_seconds"] == 280.0  # everything tracked that day
+            assert day["productive_seconds"] == 160.0  # GitHub 100 + VS Code 60 only
+            assert day["by_source"] == {"stepik": 0.0, "github": 100.0, "vscode": 60.0, "powershell": 0.0}
+
+            domains = {d["domain"]: d for d in day["domains"]}
+            assert domains["youtube.com"]["productive"] is False
+            assert domains["chatgpt.com"]["total_seconds"] == 60.0
+            assert domains["github.com"]["project"] == "DevTracker"
+            assert {p["name"]: p["total_seconds"] for p in day["projects"]} == {"DevTracker": 100.0, "IDEProj": 60.0}
+            app_domains = {a["domain"] for a in day["apps"]}
+            assert {"github.com", "youtube.com", "chatgpt.com", ""} <= app_domains
+            assert len(day["events"]) == 4
+
+            # Bad date -> safe 400 code; `day=` alias works as well.
+            bad = client.get("/api/miniapp/day", params={"date": "2026-02-30"})
+            assert bad.status_code == 400 and bad.json()["detail"] == "invalid_date"
+            alias = client.get("/api/miniapp/day", params={"day": today.isoformat()})
+            assert alias.status_code == 200 and alias.json()["date"] == today.isoformat()
+
+            # Other Mini App views use the same dynamic attribution.
+            projects = client.get("/api/miniapp/projects").json()
+            assert {p["name"] for p in projects["projects"]} == {"DevTracker", "IDEProj"}
+            stats = client.get("/api/miniapp/stats", params={"period": "7d", "group": "day"}).json()
+            assert stats["productive_seconds"] == 160.0
+            detail = client.get("/api/miniapp/project", params={"name": "DevTracker"}).json()
+            assert detail["found"] is True and detail["total_seconds"] == 100.0
+            rules = client.get("/api/miniapp/domain-project-rules").json()["rules"]
+            assert rules == [{"domain": "github.com", "project": "DevTracker", "enabled": True}]
+        finally:
+            app.dependency_overrides.pop(get_miniapp_context, None)
